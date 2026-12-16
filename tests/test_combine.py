@@ -43,14 +43,9 @@ COMBINE_CASES = [
         min_R=2,
     ),
     KernelCase(
-        "duplicate_topk_cross_stage",
-        S=64,
-        K=3,
-        epn=4,
-        H=128,
-        num_sms=8,
-        routing="duplicate_topk",
-        min_R=2,
+        "uneven_24_ep16",
+        S=17, K=3, epn=2, total_experts=24, H=128, num_sms=8,
+        min_R=16, max_R=16,
     ),
 ]
 
@@ -144,14 +139,15 @@ def _expert_ids_from_experts_to_copy(
 ):
     E = int(ctx["E"])
     R = int(ctx["R"])
-    epn = E // R
+    epn = int(ctx["epn"])
+    expert_begin = int(ctx["expert_begin"])
     expert_ids = torch.full((2 * epn,), -1, dtype=torch.int32, device=cu_seqlens.device)
     prev = 0
     for group_id in range(2 * epn):
         cur = int(cu_seqlens[group_id].item())
         if cur > prev:
             if group_id < epn:
-                expert_ids[group_id] = rank * epn + group_id
+                expert_ids[group_id] = expert_begin + group_id
             else:
                 expert_ids[group_id] = experts_to_copy_row[group_id - epn]
         prev = cur

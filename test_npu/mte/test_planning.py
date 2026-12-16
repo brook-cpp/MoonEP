@@ -28,6 +28,7 @@ import torch.multiprocessing as mp
 import torch_npu
 
 from npu_patch._device import local_device_index
+from moonep.expert_layout import ExpertLayout
 from npu_patch import Buffer, ShmemInstance, ShmemRuntime
 from npu_patch.buffer_c import create_sym_dist_tensor
 from npu_patch.launchers import (
@@ -192,23 +193,28 @@ def make_topk_case(
     seed: int,
     maxvio_sigma: Optional[float] = None,
 ):
-    epn = num_experts // world_size
+    layout = ExpertLayout.create(num_experts, world_size)
+    epn = layout.slots
+    begins = torch.tensor(layout.offsets()[:-1], dtype=torch.int32).view(-1, 1, 1)
+    counts = torch.tensor(
+        [layout.count(rank) for rank in range(world_size)], dtype=torch.int32
+    ).view(-1, 1, 1)
+    begins = torch.where(counts > 0, begins, torch.zeros_like(begins))
+    counts = counts.clamp_min(1)
     if case == "balanced":
-        rank_base = torch.arange(world_size, dtype=torch.int32).view(-1, 1, 1) * epn
         local_experts = (
             torch.arange(num_tokens * num_topk, dtype=torch.int32)
-            .remainder(epn)
             .view(1, num_tokens, num_topk)
+            .remainder(counts)
         )
-        return rank_base + local_experts
+        return begins + local_experts
 
     if case == "skewed":
         return torch.zeros((world_size, num_tokens, num_topk), dtype=torch.int32)
 
     if case == "duplicate":
-        rank_base = torch.arange(world_size, dtype=torch.int32).view(-1, 1, 1) * epn
-        token_expert = rank_base + (
-            torch.arange(num_tokens, dtype=torch.int32).view(1, -1, 1) % epn
+        token_expert = begins + (
+            torch.arange(num_tokens, dtype=torch.int32).view(1, -1, 1).remainder(counts)
         )
         kidx = torch.arange(num_topk, dtype=torch.int32).view(1, 1, -1)
         return torch.where(kidx < 2, token_expert, (token_expert + kidx) % num_experts)
@@ -243,18 +249,21 @@ def make_local_topk_case(
     maxvio_sigma: Optional[float] = None,
 ) -> torch.Tensor:
     """Build only one rank's input for profiling; no global golden is needed."""
-    epn = num_experts // world_size
+    layout = ExpertLayout.create(num_experts, world_size)
+    local_count = layout.count(rank)
+    local_begin = layout.begin(rank) if local_count else 0
+    local_count = max(local_count, 1)
     if case == "balanced":
-        values = torch.arange(num_tokens * num_topk, dtype=torch.int32) % epn
-        return (values + rank * epn).view(num_tokens, num_topk)
+        values = torch.arange(num_tokens * num_topk, dtype=torch.int32) % local_count
+        return (values + local_begin).view(num_tokens, num_topk)
 
     if case == "skewed":
         return torch.zeros((num_tokens, num_topk), dtype=torch.int32)
 
     if case == "duplicate":
         token_expert = (
-            rank * epn
-            + torch.arange(num_tokens, dtype=torch.int32).view(-1, 1) % epn
+            local_begin
+            + torch.arange(num_tokens, dtype=torch.int32).view(-1, 1) % local_count
         )
         kidx = torch.arange(num_topk, dtype=torch.int32).view(1, -1)
         return torch.where(kidx < 2, token_expert, (token_expert + kidx) % num_experts)
@@ -418,11 +427,12 @@ def planning_reference(
     route_count = num_tokens * num_topk
     if dup_rank < 0 or dup_rank >= world_size:
         raise ValueError(f"dup_rank must be in [0, {world_size}), got {dup_rank}")
-    if num_experts % world_size != 0:
-        raise ValueError("num_experts must be divisible by world_size")
-    epn = num_experts // world_size
+    if num_experts <= 0:
+        raise ValueError("num_experts must be positive")
+    layout = ExpertLayout.create(num_experts, world_size)
+    epn = layout.slots
     if num_prefetch_slots != epn:
-        raise ValueError("current Ascend planning kernel requires B == E / R")
+        raise ValueError("current Ascend planning kernel requires B == ceil(E / R)")
     if NvS < route_count:
         raise ValueError("NvS must be at least S * K")
 
@@ -436,8 +446,8 @@ def planning_reference(
 
     balance = torch.empty(world_size, dtype=torch.int64)
     for owner in range(world_size):
-        beg = owner * epn
-        balance[owner] = expert_count[beg:beg + epn].sum() - route_count
+        beg = layout.begin(owner)
+        balance[owner] = expert_count[beg:beg + layout.count(owner)].sum() - route_count
 
     z_tensor = torch.zeros((world_size, world_size), dtype=torch.int64)
     while True:
@@ -454,11 +464,13 @@ def planning_reference(
 
     alloc_by_expert = torch.zeros((num_experts, world_size), dtype=torch.int64)
     for expert in range(num_experts):
-        alloc_by_expert[expert, expert // epn] = expert_count[expert]
+        alloc_by_expert[expert, layout.owner(expert)] = expert_count[expert]
 
     for owner in range(world_size):
-        expert_base = owner * epn
-        remaining = expert_count[expert_base:expert_base + epn].clone()
+        expert_base = layout.begin(owner)
+        remaining = expert_count[
+            expert_base:expert_base + layout.count(owner)
+        ].clone()
         quotas = z_tensor[owner].clone()
         while True:
             target_rank = int(torch.argmax(quotas).item())
@@ -484,8 +496,8 @@ def planning_reference(
     cu_seqlens = torch.zeros((world_size, num_experts + num_prefetch_slots), dtype=torch.int64)
 
     for dest_rank in range(world_size):
-        local_start = dest_rank * epn
-        local_end = local_start + epn
+        local_start = layout.begin(dest_rank)
+        local_end = local_start + layout.count(dest_rank)
         remote_experts = [
             expert for expert in range(num_experts)
             if int(alloc_by_expert[expert, dest_rank].item()) > 0
@@ -853,8 +865,6 @@ def ensure_maxvio_args(args) -> None:
 
     world_size = int(args.ep_size)
     num_experts = int(args.num_experts or (world_size * 2))
-    if num_experts % world_size != 0:
-        raise ValueError("--num-experts must be divisible by --ep-size")
     if args.num_topk > num_experts:
         raise ValueError("--case maxvio requires --num-topk <= --num-experts")
 
@@ -912,9 +922,7 @@ def compact_dup_output(
 def build_golden_case(args, case: str):
     world_size = int(args.ep_size)
     num_experts = int(args.num_experts or (world_size * 2))
-    if num_experts % world_size != 0:
-        raise ValueError("--num-experts must be divisible by --ep-size")
-    epn = num_experts // world_size
+    epn = (num_experts + world_size - 1) // world_size
     num_prefetch_slots = int(args.num_prefetch_slots or epn)
     if num_prefetch_slots != epn:
         raise ValueError(
@@ -1160,7 +1168,7 @@ def create_ipport_planning_context(rank: int, args, shmem):
     world_size = int(args.ep_size)
     num_experts = int(args.num_experts or (world_size * 2))
     num_prefetch_slots = int(
-        args.num_prefetch_slots or (num_experts // world_size)
+        args.num_prefetch_slots or ((num_experts + world_size - 1) // world_size)
     )
     NvS = int(args.num_max_tokens_per_rank or (args.num_tokens * args.num_topk))
     local_elements, symmetric_bytes = planning_workspace_sizes(
@@ -1272,9 +1280,7 @@ def run_profile(
 def run_case(rank: int, ctx, args, case: str) -> None:
     world_size = int(args.ep_size)
     num_experts = int(args.num_experts or (world_size * 2))
-    if num_experts % world_size != 0:
-        raise ValueError("--num-experts must be divisible by --ep-size")
-    epn = num_experts // world_size
+    epn = (num_experts + world_size - 1) // world_size
     num_prefetch_slots = int(args.num_prefetch_slots or epn)
     if num_prefetch_slots != epn:
         raise ValueError("current Planning op requires --num-prefetch-slots == num_experts / ep_size")
@@ -1633,7 +1639,7 @@ def run_rank(local_rank: int, args) -> None:
             num_experts,
             world_size,
             num_sms=args.core_num,
-            B=num_experts // world_size,
+            B=(num_experts + world_size - 1) // world_size,
             explicitly_destroy=True,
         )
         if not ShmemRuntime.is_initialized():

@@ -6,6 +6,7 @@
 #include "kernel_operator.h"
 #include "shmem.h"
 
+#include "ascend_moonep/kernels/expert_layout.h"
 #include "ascend_moonep/kernels/launch.h"
 
 using namespace AscendC;
@@ -61,6 +62,7 @@ void MoonEPShmemGradReduceUdmaFused(
     GM_ADDR workspace_addr,
     GM_ADDR experts_to_copy_addr,
     int32_t epn,
+    int32_t num_experts,
     int32_t hidden,
     int32_t projection,
     int32_t ranks,
@@ -98,8 +100,10 @@ void MoonEPShmemGradReduceUdmaFused(
                 continue;
             }
 
-            int32_t dstRankIdx = dstIdx / epn;
-            int32_t dstExpertIdx = dstIdx % epn;
+            int32_t dstRankIdx =
+                ascend_moonep::ExpertOwner(dstIdx, num_experts, ranks);
+            int32_t dstExpertIdx =
+                dstIdx - ascend_moonep::ExpertBegin(dstRankIdx, num_experts, ranks);
             if (dstRankIdx != rank) {
                 continue;
             }
@@ -147,6 +151,7 @@ static int LaunchGradReduceUdma(
     void* workspace,
     const int32_t* experts_to_copy,
     int32_t epn,
+    int32_t num_experts,
     int32_t hidden,
     int32_t projection,
     int32_t ranks,
@@ -155,9 +160,11 @@ static int LaunchGradReduceUdma(
     int32_t blocks,
     bool pointer_targets)
 {
-    if (stream == nullptr || expert_grads == nullptr ||
+    if (stream == nullptr ||
+        (expert_grads == nullptr && !(pointer_targets && epn == 0)) ||
         reduce_buffers == nullptr || experts_to_copy == nullptr ||
-        workspace == nullptr || epn <= 0 || hidden <= 0 ||
+        workspace == nullptr || (pointer_targets ? epn < 0 : epn <= 0) ||
+        num_experts <= 0 || hidden <= 0 ||
         projection <= 0 || ranks <= 0 || slots < 0 || rank < 0 ||
         rank >= ranks || blocks <= 0) {
         return ACL_ERROR_INVALID_PARAM;
@@ -183,27 +190,27 @@ static int LaunchGradReduceUdma(
         reinterpret_cast<uint8_t*>(reduce_buffers),
         reinterpret_cast<uint8_t*>(workspace),
         reinterpret_cast<uint8_t*>(const_cast<int32_t*>(experts_to_copy)),
-        epn, hidden, projection, ranks, slots, rank, pointer_targets);
+        epn, num_experts, hidden, projection, ranks, slots, rank, pointer_targets);
 
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
 }
 
 extern "C" ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce_udma(
     void* stream, void* expert_grads, void* reduce_buffers, void* workspace,
-    const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+    const int32_t* experts_to_copy, int32_t epn, int32_t num_experts, int32_t hidden,
     int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
     int32_t blocks)
 {
     return LaunchGradReduceUdma(stream, expert_grads, reduce_buffers, workspace,
-        experts_to_copy, epn, hidden, projection, ranks, slots, rank, blocks, false);
+        experts_to_copy, epn, num_experts, hidden, projection, ranks, slots, rank, blocks, false);
 }
 
 extern "C" ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce_targets_udma(
     void* stream, void* target_ptrs, void* reduce_buffers, void* workspace,
-    const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+    const int32_t* experts_to_copy, int32_t epn, int32_t num_experts, int32_t hidden,
     int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
     int32_t blocks)
 {
     return LaunchGradReduceUdma(stream, target_ptrs, reduce_buffers, workspace,
-        experts_to_copy, epn, hidden, projection, ranks, slots, rank, blocks, true);
+        experts_to_copy, epn, num_experts, hidden, projection, ranks, slots, rank, blocks, true);
 }

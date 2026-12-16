@@ -6,6 +6,7 @@
 #include "kernel_operator.h"
 #include "shmem.h"
 
+#include "ascend_moonep/kernels/expert_layout.h"
 #include "ascend_moonep/kernels/launch.h"
 
 using namespace AscendC;
@@ -295,6 +296,7 @@ void MoonEPShmemGradReduceFused(
     GM_ADDR reduce_buffers_addr,
     GM_ADDR experts_to_copy_addr,
     int32_t epn,
+    int32_t num_experts,
     int32_t hidden,
     int32_t projection,
     int32_t ranks,
@@ -311,7 +313,10 @@ void MoonEPShmemGradReduceFused(
     auto* target_ptrs = reinterpret_cast<__gm__ uint64_t*>(expert_grads_addr);
     auto* reduce = reinterpret_cast<__gm__ float*>(reduce_buffers_addr);
     auto* plan = reinterpret_cast<__gm__ int32_t*>(experts_to_copy_addr);
-    const int32_t local_begin = rank * epn;
+    const int32_t local_begin =
+        ascend_moonep::ExpertBegin(rank, num_experts, ranks);
+    const int32_t local_count =
+        ascend_moonep::ExpertCount(rank, num_experts, ranks);
     const int64_t matrix = static_cast<int64_t>(hidden) * projection;
     const int64_t reduce_entries = static_cast<int64_t>(ranks) * slots;
     const int64_t tiles_per_expert = CeilDiv(matrix, kTileElements);
@@ -324,7 +329,7 @@ void MoonEPShmemGradReduceFused(
     auto* reduce_pong_ub = reinterpret_cast<__ubuf__ float*>(
         kUbScratchOffset + 2 * kTileBytes);
 
-    for (int32_t local_expert = 0; local_expert < epn; ++local_expert) {
+    for (int32_t local_expert = 0; local_expert < local_count; ++local_expert) {
         const int32_t global_expert = local_begin + local_expert;
         // Adapt pointer targets to the existing dense accumulation contract:
         // one expert allocation is a one-row dense view, addressed at row 0.
@@ -369,6 +374,7 @@ static int LaunchGradReduce(
     void* reduce_buffers,
     const int32_t* experts_to_copy,
     int32_t epn,
+    int32_t num_experts,
     int32_t hidden,
     int32_t projection,
     int32_t ranks,
@@ -377,9 +383,10 @@ static int LaunchGradReduce(
     int32_t blocks,
     bool pointer_targets)
 {
-    if (stream == nullptr || expert_grads == nullptr ||
+    if (stream == nullptr ||
+        (expert_grads == nullptr && !(pointer_targets && epn == 0)) ||
         reduce_buffers == nullptr || experts_to_copy == nullptr ||
-        epn <= 0 || hidden <= 0 ||
+        (pointer_targets ? epn < 0 : epn <= 0) || num_experts <= 0 || hidden <= 0 ||
         projection <= 0 || ranks <= 0 || slots < 0 || rank < 0 ||
         rank >= ranks || blocks <= 0) {
         return ACL_ERROR_INVALID_PARAM;
@@ -397,6 +404,7 @@ static int LaunchGradReduce(
         reinterpret_cast<std::uint8_t*>(reduce_buffers),
         reinterpret_cast<std::uint8_t*>(const_cast<int32_t*>(experts_to_copy)),
         epn,
+        num_experts,
         hidden,
         projection,
         ranks,
@@ -408,20 +416,20 @@ static int LaunchGradReduce(
 
 extern "C" ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce(
     void* stream, void* expert_grads, void* reduce_buffers,
-    const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+    const int32_t* experts_to_copy, int32_t epn, int32_t num_experts, int32_t hidden,
     int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
     int32_t blocks)
 {
     return LaunchGradReduce(stream, expert_grads, reduce_buffers, experts_to_copy,
-        epn, hidden, projection, ranks, slots, rank, blocks, false);
+        epn, num_experts, hidden, projection, ranks, slots, rank, blocks, false);
 }
 
 extern "C" ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce_targets(
     void* stream, void* target_ptrs, void* reduce_buffers,
-    const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+    const int32_t* experts_to_copy, int32_t epn, int32_t num_experts, int32_t hidden,
     int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
     int32_t blocks)
 {
     return LaunchGradReduce(stream, target_ptrs, reduce_buffers, experts_to_copy,
-        epn, hidden, projection, ranks, slots, rank, blocks, true);
+        epn, num_experts, hidden, projection, ranks, slots, rank, blocks, true);
 }

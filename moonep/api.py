@@ -2,8 +2,8 @@
 MoonEP Top-level API.
 
 Notation: S = input tokens per rank, K = routed top-k per token, E = total routed
-experts in the EP group, R = number of EP ranks (EP comm size), epn = E/R local
-experts and prefetch slots per rank, NvS = dispatched token slots per rank (S*K
+experts in the EP group, R = number of EP ranks (EP comm size), epn = ceil(E/R)
+maximum local experts and prefetch slots per rank, NvS = dispatched token slots per rank (S*K
 real tokens plus per-VM-group padding), H = hidden size, H' = expert FFN
 intermediate size.
 
@@ -65,6 +65,7 @@ from .buffer import (
     get_multicast_granularity,
 )
 from .constants import DEDUP_BUILDER_WARPS
+from .expert_layout import ExpertLayout
 from .planning import MoonEPCommPlan, allocate_planning_outputs, launch_planning
 from .inter_rank_sync import launch_inter_rank_sync
 from .dispatch import launch_dispatch
@@ -194,6 +195,8 @@ def _launch_grad_reduces(
             meta_stride=int(ctx['meta_chunk_padded']),
             barrier_off=int(ctx['BARRIER_OFF']),
             grid_sync_bar=ctx['grid_sync_bar'],
+            expert_begin=int(ctx['expert_begin']),
+            local_expert_count=int(ctx['local_expert_count']),
         )
 
 
@@ -210,7 +213,7 @@ def _create_context(
     """Pre-allocate all NVLink shared buffers and local temp buffers.
 
     The extra logical NvS slots from token_padding are bounded by
-    (token_padding - 1) * 2 * E / num_ep_ranks. The logical capacity is then
+    (token_padding - 1) * 2 * ceil(E / num_ep_ranks). The logical capacity is then
     rounded up to token_padding, while the physical allocation is separately
     aligned to VMM granularity.
     NVLink shared buffer layout:
@@ -244,19 +247,19 @@ def _create_context(
     max_sms = torch.cuda.get_device_properties(device).multi_processor_count
     num_sms_dedup = _num_sms_dedup_from_env(max_sms)
 
-    epn = E // R
-    assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
+    layout = ExpertLayout.create(E, R)
+    epn = layout.slots
     assert isinstance(token_padding, int) and token_padding > 0, \
         f"token_padding must be a positive int, got {token_padding}"
 
     NvS_capacity = S * K
 
     # The current constructive planner lets each destination rank receive
-    # tokens from at most one remote home group. Each home group has E/R
-    # experts, so each rank has at most E/R remote expert segments, plus at
-    # most E/R local expert segments. Each non-empty segment is padded up
+    # tokens from at most one remote home group. Each home group has at most
+    # epn experts, so each rank has at most epn remote expert segments, plus at
+    # most epn local expert segments. Each non-empty segment is padded up
     # from at least 1 real token slot to a multiple of token_padding, so the
-    # extra logical NvS slot bound is (token_padding - 1) * 2 * E/R.
+    # extra logical NvS slot bound is (token_padding - 1) * 2 * epn.
     # This tight bound is not necessarily a multiple of token_padding.
     # Dispatch returns the full logical [NvS, H] view. Aligning NvS to
     # token_padding lets callers launch tiled operators with fixed shapes
@@ -374,6 +377,9 @@ def _create_context(
         'group': group,
         'R': R, 'E': E, 'S': S, 'K': K, 'H': H,
         'N': N, 'NvS': NvS,
+        'expert_layout': layout, 'epn': epn,
+        'expert_begin': layout.begin(rank),
+        'local_expert_count': layout.count(rank),
         'NvS_capacity': NvS_capacity,
         'NvS_padded': NvS_padded,
         'num_sms': num_sms,
@@ -442,8 +448,8 @@ class Buffer:
             S: input tokens per rank.
             H: hidden size.
             K: routed top-k per token.
-            E: total routed experts in the EP group; must be divisible by
-                ``num_ep_ranks``.
+            E: total routed experts in the EP group. Experts are distributed
+                contiguously and differ by at most one per rank.
             num_ep_ranks: EP group size (R); must equal the group world size.
             num_sms: SM count for the comm kernels; None defaults to 32.
             token_padding: each non-empty VM group is padded up to a multiple
@@ -479,6 +485,14 @@ class Buffer:
             device=int(self._ctx['device']),
             priority=self.comm_stream_priority,
         )
+
+    @property
+    def expert_layout(self) -> ExpertLayout:
+        return self._require_ctx()['expert_layout']
+
+    @property
+    def local_expert_count(self) -> int:
+        return int(self._require_ctx()['local_expert_count'])
 
     @property
     def destroyed(self) -> bool:
@@ -693,6 +707,8 @@ class Buffer:
             meta_stride=int(ctx['meta_chunk_padded']),
             barrier_off=int(ctx['BARRIER_OFF']),
             grid_sync_bar=ctx['grid_sync_bar'],
+            expert_begin=int(ctx['expert_begin']),
+            local_expert_count=int(ctx['local_expert_count']),
         )
 
     def dispatch(
@@ -753,7 +769,7 @@ class Buffer:
             - route_weights_nvs: [NvS] fp32, or None when ``route_weights_sk``
               is None.
             - cu_seqlens: [2*epn] int32 padded token end offset per VM group
-              row, where epn=E/R; None on the plan-reuse path.
+              row, where epn=ceil(E/R); None on the plan-reuse path.
             - plan: MoonEPCommPlan; save it for prefetch/combine and both
               backward passes.
         """
@@ -860,7 +876,8 @@ class Buffer:
             plan: MoonEPCommPlan returned by ``dispatch``.
             async_finish: run on the comm stream and return a CUDA event.
             local_gate_weight / local_up_weight / local_down_weight:
-                [epn, H, H'] contiguous local expert weights, where epn=E/R.
+                [epn, H, H'] contiguous local expert weights, where epn=ceil(E/R).
+                Unused tail rows on ranks with fewer experts must remain inactive.
                 bf16 for unquantized experts, uint8 for packed MXFP4.
             gate_prefetch_buffer / up_prefetch_buffer /
             down_prefetch_buffer:
@@ -886,7 +903,7 @@ class Buffer:
 
         assert isinstance(plan, MoonEPCommPlan), "Buffer.prefetch_weight: plan is required"
         R = int(ctx['R'])
-        epn = int(ctx['E']) // R
+        epn = int(ctx['epn'])
         local_weights = (local_gate_weight, local_up_weight, local_down_weight)
         prefetch_buffers = (
             gate_prefetch_buffer,
@@ -1145,7 +1162,7 @@ class Buffer:
         ctx = self._require_ctx()
 
         R = int(ctx['R'])
-        epn = int(ctx['E']) // R
+        epn = int(ctx['epn'])
         local_grads = (local_gate_grad, local_up_grad, local_down_grad)
         reduce_buffers = (
             gate_reduce_buffer,

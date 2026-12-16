@@ -151,9 +151,10 @@ public:
 
     explicit PrefetchWeight(int64_t /*local_mem_size*/) {}
     torch::Tensor compute_from_ptrs(torch::Tensor pointers, torch::Tensor slots,
-        torch::Tensor plan, int64_t local_experts, bool use_udma, int64_t num_sms) {
+        torch::Tensor plan, int64_t local_experts, int64_t num_experts,
+        bool use_udma, int64_t num_sms) {
         return ascend_moonep::ops::LaunchPrefetchPushPointers(
-            pointers, slots, plan, local_experts, use_udma, num_sms);
+            pointers, slots, plan, local_experts, num_experts, use_udma, num_sms);
     }
 
     void destroy() {}
@@ -187,6 +188,7 @@ public:
         torch::Tensor reduce_buffers,
         torch::Tensor experts_to_copy,
         int64_t epn,
+        int64_t num_experts,
         int64_t hidden,
         int64_t projection,
         int64_t ranks,
@@ -201,6 +203,7 @@ public:
             reduce_buffers,
             experts_to_copy,
             epn,
+            num_experts,
             hidden,
             projection,
             ranks,
@@ -212,14 +215,14 @@ public:
 
     void compute_targets(
         torch::Tensor target_ptrs, torch::Tensor reduce_buffers,
-        torch::Tensor experts_to_copy, int64_t epn, int64_t hidden,
+        torch::Tensor experts_to_copy, int64_t epn, int64_t num_experts, int64_t hidden,
         int64_t projection, int64_t ranks, int64_t slots, int64_t rank,
         int64_t blocks, bool use_udma = false,
         c10::optional<torch::Tensor> workspace = c10::nullopt) {
         TORCH_CHECK(rank == aclshmem_my_pe(),
                     "rank does not match the active CANN-SHMEM PE");
         ascend_moonep::ops::GradReduceTargets(target_ptrs, reduce_buffers, experts_to_copy,
-            epn, hidden, projection, ranks, slots, rank, blocks, use_udma,
+            epn, num_experts, hidden, projection, ranks, slots, rank, blocks, use_udma,
             workspace.value_or(torch::Tensor()));
     }
 };
@@ -521,7 +524,8 @@ static auto prefetch_weight_registry =
         .def("compute", &ascend_moonep::torch_classes::PrefetchWeight::compute)
         .def("compute_from_ptrs", &ascend_moonep::torch_classes::PrefetchWeight::compute_from_ptrs,
              "", {torch::arg("pointers"), torch::arg("slots"), torch::arg("plan"),
-                  torch::arg("local_experts"), torch::arg("use_udma"),
+                  torch::arg("local_experts"), torch::arg("num_experts"),
+                  torch::arg("use_udma"),
                   torch::arg("num_sms") = int64_t{32}})
         .def("destroy", &ascend_moonep::torch_classes::PrefetchWeight::destroy);
 
@@ -532,7 +536,7 @@ static auto grad_reduce_registry =
         .def("compute_targets", &ascend_moonep::torch_classes::GradReduce::compute_targets,
              "", {torch::arg("target_ptrs"), torch::arg("reduce_buffers"),
                   torch::arg("experts_to_copy"), torch::arg("epn"),
-                  torch::arg("hidden"), torch::arg("projection"),
+                  torch::arg("num_experts"), torch::arg("hidden"), torch::arg("projection"),
                   torch::arg("ranks"), torch::arg("slots"), torch::arg("rank"),
                   torch::arg("blocks"), torch::arg("use_udma") = false,
                   torch::arg("workspace") = c10::IValue()});

@@ -362,15 +362,18 @@ def launch_prefetch(
 
 
 def launch_prefetch_from_ptrs(source_ptrs, prefetch_buffers, experts_to_copy,
-                              local_experts, *, num_sms: int = 32):
+                              local_experts, *, num_sms: int = 32,
+                              num_experts: int | None = None):
     """Submit prepared weight pointers; MTE uses ``num_sms`` AIVs."""
     use_udma = _env_use_udma('prefetch')
     global _PREFETCH_WEIGHT
     if _PREFETCH_WEIGHT is None:
         _PREFETCH_WEIGHT = torch.classes.AscendMoonEP.PrefetchWeight(0)
+    if num_experts is None:
+        num_experts = local_experts * int(experts_to_copy.shape[0])
     return _PREFETCH_WEIGHT.compute_from_ptrs(
         source_ptrs, prefetch_buffers, experts_to_copy,
-        local_experts, use_udma, num_sms)
+        local_experts, num_experts, use_udma, num_sms)
 
 
 def launch_grad_reduce(
@@ -383,6 +386,7 @@ def launch_grad_reduce(
     meta_stride: int,
     barrier_off: int,
     grid_sync_bar: torch.Tensor,
+    num_experts: int | None = None,
 ) -> None:
     """Accumulate symmetric reduce slots into owner gradients.
 
@@ -414,6 +418,8 @@ def launch_grad_reduce(
     epn, H, Hp = (int(value) for value in remote_expert_grads.shape)
     B, buf_H, buf_Hp = (int(value) for value in remote_reduce_buffers.shape)
     R, plan_B = (int(value) for value in experts_to_copy.shape)
+    if num_experts is None:
+        num_experts = epn * R
     assert (buf_H, buf_Hp) == (H, Hp)
     assert plan_B == B
     assert 0 <= rank < R
@@ -430,6 +436,7 @@ def launch_grad_reduce(
         remote_reduce_buffers,
         experts_to_copy,
         epn,
+        num_experts,
         H,
         Hp,
         R,
@@ -447,6 +454,7 @@ def launch_grad_reduce_targets(
     rank: int,
     num_sms: int,
     udma_workspace: torch.Tensor | None = None,
+    num_experts: int | None = None,
 ) -> None:
     """Explicit canonical-pointer contract, distinct from the dense entry.
 
@@ -478,6 +486,8 @@ def launch_grad_reduce_targets(
     epn = int(target_ptrs.numel())
     B, H, Hp = (int(value) for value in reduce_buffers.shape)
     R, plan_B = (int(value) for value in experts_to_copy.shape)
+    if num_experts is None:
+        num_experts = epn * R
     assert plan_B == B
     assert 0 <= rank < R
     device = target_ptrs.device
@@ -492,5 +502,5 @@ def launch_grad_reduce_targets(
         _GRAD_REDUCE = torch.classes.AscendMoonEP.GradReduce()
     _GRAD_REDUCE.compute_targets(
         target_ptrs, reduce_buffers, experts_to_copy,
-        epn, H, Hp, R, B, rank, blocks, use_udma,
+        epn, num_experts, H, Hp, R, B, rank, blocks, use_udma,
         udma_workspace if use_udma else None)

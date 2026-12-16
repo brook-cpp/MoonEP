@@ -4,6 +4,7 @@
 #include "acl/acl.h"
 #include "kernel_operator.h"
 #include "shmem.h"
+#include "ascend_moonep/kernels/expert_layout.h"
 #include "ascend_moonep/kernels/launch.h"
 #include "opdev/bfloat16.h"
 using namespace AscendC;
@@ -29,6 +30,7 @@ void prefetch_pointer_push_mte(
     GM_ADDR weight_slots_addr,
     GM_ADDR experts_to_copy_addr,
     int64_t row_elements,
+    int32_t num_experts,
     int32_t local_experts,
     int32_t ranks,
     int32_t slots,
@@ -46,7 +48,8 @@ void prefetch_pointer_push_mte(
         static_cast<int32_t>(sizeof(bfloat16_t)) / 2;
     const int64_t chunks = PrefetchCeilDiv(row_elements, tile_elements);
     const int64_t entries = static_cast<int64_t>(ranks) * slots;
-    const int32_t local_begin = rank * local_experts;
+    const int32_t local_begin =
+        ascend_moonep::ExpertBegin(rank, num_experts, ranks);
     auto* ping = reinterpret_cast<__ubuf__ bfloat16_t*>(kPrefetchUbOffset);
     auto* pong = ping + tile_elements;
     int32_t buffer = 0;
@@ -84,11 +87,14 @@ void prefetch_pointer_push_mte(
 
 extern "C" ASCEND_MOONEP_EXPORT int moonep_prefetch_pointer_push_mte(
     void* stream, const uint64_t* source_ptrs, void* weight_slots,
-    const int32_t* experts_to_copy, int64_t row_elements, int32_t local_experts,
+    const int32_t* experts_to_copy, int64_t row_elements, int32_t num_experts,
+    int32_t local_experts,
     int32_t ranks, int32_t slots, int32_t rank, int32_t blocks)
 {
-    if (stream == nullptr || source_ptrs == nullptr || weight_slots == nullptr ||
-        experts_to_copy == nullptr || row_elements <= 0 || local_experts <= 0 ||
+    if (stream == nullptr || (local_experts > 0 && source_ptrs == nullptr) ||
+        weight_slots == nullptr ||
+        experts_to_copy == nullptr || row_elements <= 0 || num_experts <= 0 ||
+        local_experts < 0 ||
         ranks <= 0 || slots <= 0 || rank < 0 || rank >= ranks || blocks <= 0 ||
         ranks != aclshmem_n_pes()) {
         return ACL_ERROR_INVALID_PARAM;
@@ -98,6 +104,6 @@ extern "C" ASCEND_MOONEP_EXPORT int moonep_prefetch_pointer_push_mte(
         reinterpret_cast<uint8_t*>(const_cast<uint64_t*>(source_ptrs)),
         reinterpret_cast<uint8_t*>(weight_slots),
         reinterpret_cast<uint8_t*>(const_cast<int32_t*>(experts_to_copy)),
-        row_elements, local_experts, ranks, slots, rank);
+        row_elements, num_experts, local_experts, ranks, slots, rank);
     return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
 }

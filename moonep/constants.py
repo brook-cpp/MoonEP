@@ -3,8 +3,6 @@
 # Bit widths for the packed int32 dedup encodings (single source of
 # truth for planning / dispatch kernels and tests).
 # ============================================================
-# 2^7 = 128, which is enough for current mainstream EP settings
-RANK_BITS = 7
 # Topk up to 32 uses a single b32 kmask; KIDX_BITS is wider so the packed
 # kidx field keeps room for future non-bitmask encodings.
 KIDX_BITS = 7

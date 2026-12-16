@@ -461,7 +461,7 @@ def cleanup_ctx():
 # Driver
 # -------------------------------------------------------------------------
 
-EP_SIZES = [4, 8, 16, 32, 64]
+EP_SIZES = [4, 8, 16, 32, 64, 120]
 
 
 def build_configs():
@@ -478,7 +478,6 @@ def build_configs():
     configs = []
     for ep in EP_SIZES:
         E = TOTAL_EXPERTS
-        assert E % ep == 0, f"E ({E}) must be divisible by ep ({ep})"
         for H in HIDDENS:
             for K in TOPKS:
                 for S in SEQLENS:

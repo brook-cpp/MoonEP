@@ -16,6 +16,8 @@ from collections.abc import Sequence
 import torch
 import torch_npu
 import torch.distributed as dist
+
+from moonep.expert_layout import ExpertLayout
 # Plan B: the C-interface path no longer depends on the shmem Python package.
 # import shmem.core as core
 
@@ -233,8 +235,8 @@ def _create_context(
                       RuntimeWarning, stacklevel=3)
         num_sms = bounded
 
-    epn = E // R
-    assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
+    layout = ExpertLayout.create(E, R)
+    epn = layout.slots
     assert isinstance(token_padding, int) and token_padding > 0, \
         f"token_padding must be a positive int, got {token_padding}"
     if B is None:
@@ -320,6 +322,9 @@ def _create_context(
         '_uses_process_group': uses_process_group,
         'R': R, 'E': E, 'S': S, 'K': K, 'H': H,
         'B': B,
+        'expert_layout': layout, 'epn': epn,
+        'expert_begin': layout.begin(rank),
+        'local_expert_count': layout.count(rank),
         'N': N, 'NvS': NvS,
         'num_sms': num_sms,
         'num_sms_dedup': num_sms_dedup,
@@ -492,6 +497,14 @@ class Buffer:
             priority=self.comm_stream_priority,
         )
         _C._set_world_barrier_policy(self._ctx['barrier_mode'], self._ctx['num_sms'])
+
+    @property
+    def expert_layout(self) -> ExpertLayout:
+        return self._require_ctx()['expert_layout']
+
+    @property
+    def local_expert_count(self) -> int:
+        return int(self._require_ctx()['local_expert_count'])
 
     @property
     def destroyed(self) -> bool:
@@ -717,7 +730,7 @@ class Buffer:
         ctx = self._require_ctx()
         expert_tensors = tuple(expert_tensors)
         ranks, slots = int(ctx['R']), int(ctx['B'])
-        local_experts = int(ctx['E']) // ranks
+        local_experts = int(ctx['local_expert_count'])
         dtype = comm_buffer_source.dtype
         if dtype not in (torch.bfloat16, torch.float32):
             raise TypeError('expert communication buffer must be BF16 or FP32')
@@ -749,7 +762,7 @@ class Buffer:
                 comm_buffer_source.device != ctx['hidden_buf_local'].device):
             raise ValueError('weight prefetch slots must be contiguous BF16 [B,M,N] on the Buffer device')
         comm_buffer = symmetric_source(comm_buffer_source)
-        local_experts = int(ctx['E']) // int(ctx['R'])
+        local_experts = int(ctx['local_expert_count'])
         rows, cols = map(int, comm_buffer.shape[1:])
         expert_bytes = rows * cols * comm_buffer.element_size()
         slot_bytes = slots * expert_bytes
@@ -781,7 +794,7 @@ class Buffer:
     @staticmethod
     def _prepare_grad_reduce_storage(ctx, comm_buffer):
         ranks, slots = int(ctx['R']), int(ctx['B'])
-        if slots != int(ctx['E']) // ranks:
+        if slots != int(ctx['epn']):
             raise ValueError('gradient reduction requires one gradient slot per local expert')
         if ctx.get('_grad_reduce_use_udma', False) and ctx.get('_grad_reduce_target_workspace') is None:
             blocks = min(int(ctx['num_sms']), 64)
@@ -1080,8 +1093,8 @@ class Buffer:
             [0, epn) are backed/read);
           - ``weight_slots`` = this rank's local slot chunk, shape
             ``[B, H, H']``.
-        This matches the kernel addressing ``owner = expert/epn`` and
-        ``source = (expert%epn)*H*Hp`` (analysis §4.2).
+        This matches the kernel addressing through the shared ExpertLayout:
+        owner=ExpertOwner(expert), source=(expert-ExpertBegin(owner))*H*Hp.
         """
         self._ensure_shmem_views()
         E = int(ctx['E'])
@@ -1089,11 +1102,9 @@ class Buffer:
         # The op layer requires shmem tensors pointing at the "local part of
         # symmetric memory": this rank's local home chunk / [B] slot chunk,
         # with every rank's chunks occupying the same symmetric slots.
-        # The kernel resolves peers via aclshmem_ptr with
-        # owner=expert/epn, source=(expert%epn)*H*Hp, where epn is derived
-        # from weight_home.shape[0] (logical E), while data_ptr is the local
-        # home symmetric base (only rows [0, epn) are backed). Per §6 the
-        # framework registers the full weight's *local physical segments* and
+        # The kernel resolves peers via the non-uniform ExpertLayout owner/local
+        # mapping, while data_ptr is this rank's local home symmetric base.
+        # The framework registers the full weight's *local physical segments* and
         # attaches this rank's source VAs to the tensor:
         #   _moonep_owner_source_va -- source VA of the local home chunk
         #   _moonep_slot_source_va  -- source VA of the local slot chunk
@@ -1142,8 +1153,8 @@ class Buffer:
         ``[B,H,H']`` local slot carrier) are framework-side VMM tensors; map
         them to local symmetric bases and build the op's *local* shmem tensors
         (analysis §4.3):
-          - ``full_grad_home`` = this rank's home grad rows (physical
-            ``[E/R]``; data_ptr points at the local home base);
+          - ``full_grad_home`` = this rank's padded home grad rows (physical
+            ``[ceil(E/R)]``; data_ptr points at the local home base);
           - ``reduce_slots``   = this rank's local reduction slots
             ``[B, H, H']``.
         ``experts_to_copy`` still carries the full ``[R, B]`` plan.
@@ -1152,10 +1163,7 @@ class Buffer:
         rank = int(ctx['rank'])
         E = int(ctx['E'])
         R = int(ctx['R'])
-        if R <= 0 or E % R:
-            raise RuntimeError(
-                f'invalid expert layout for grad reduce: E={E}, R={R}')
-        epn = E // R
+        epn = int(ctx['epn'])
         B = int(ctx['B'])
         num_sms = int(ctx['num_sms'])
         for full_grad, reduce_buffer in zip(projection_grads, reduce_buffers):
@@ -1165,7 +1173,7 @@ class Buffer:
             # _moonep_slot_source_va), which the Buffer maps to local symmetric
             # bases via get_buffer_ptr:
             #   full_grad_home = symmetric base of this rank's home grad chunk
-            #     (physical shape [epn=E/R], data_ptr on the local home
+            #     (physical shape [epn=ceil(E/R)], data_ptr on the local home
             #     backing). The GradReduce native ABI accepts epn directly
             #     since 43aba6a; faking this view as [E] makes the kernel run
             #     past the caller-owned physical allocation when EP > 1.

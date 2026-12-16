@@ -227,7 +227,7 @@ class PrefetchOp(KernelOp):
       - shmem_instance_id: shmem runtime instance to operate on (default 0; the
         shmem Python API currently supports a single instance).
     compute_from_ptrs(ctx, source_ptrs, weight_slots, experts_to_copy):
-      - setup-prepared ordinary BF16 sources via INT64 [E/R] addresses
+      - setup-prepared ordinary BF16 sources via INT64 [local_expert_count] addresses
       - symmetric BF16 [B,M,N] slots and shared INT32 [R,B] plan
       - launcher selects MTE/URMA from the prefetch environment flag.
     """
@@ -261,9 +261,7 @@ class PrefetchOp(KernelOp):
     def compute_from_ptrs(self, ctx, source_ptrs, weight_slots, experts_to_copy):
         """Push prepared expert sources through the registered custom class."""
         ranks, experts, slots = int(ctx['R']), int(ctx['E']), int(ctx['B'])
-        if ranks <= 0 or experts % ranks:
-            raise RuntimeError(f'invalid expert layout for prefetch: E={experts}, R={ranks}')
-        local_experts = experts // ranks
+        local_experts = int(ctx['local_expert_count'])
         if weight_slots.ndim != 3:
             raise ValueError('PrefetchOp.compute_from_ptrs: weight_slots must be [B,M,N]')
         rows, columns = map(int, weight_slots.shape[1:])
@@ -276,7 +274,8 @@ class PrefetchOp(KernelOp):
             ),
         )
         return launch_prefetch_from_ptrs(
-            source_ptrs, weight_slots, experts_to_copy, local_experts, num_sms=self.num_sms)
+            source_ptrs, weight_slots, experts_to_copy, local_experts,
+            num_sms=self.num_sms, num_experts=experts)
 
 
 class GradReduceOp(KernelOp):
@@ -284,8 +283,8 @@ class GradReduceOp(KernelOp):
 
     compute(ctx, full_grad_home, reduce_buffer, experts_to_copy, rank, num_sms,
             shmem_instance_id=0):
-      - full_grad_home [epn, H, H'] fp32 (this rank's physical home grad
-        rows), where epn=E/R.  The logical ``full_grad`` projection remains
+      - full_grad_home [epn, H, H'] fp32 (this rank's padded physical home grad
+        rows), where epn=ceil(E/R). The logical ``full_grad`` projection remains
         ``[E+B,H,H']``; its owner source VA names only this rank's epn-row
         caller-owned backing.
       - reduce_buffer: the logical [R, B, H, H'] dist view (all R ranks'
@@ -302,7 +301,8 @@ class GradReduceOp(KernelOp):
 
     compute_targets(ctx, target_ptrs, reduce_buffer, experts_to_copy, rank,
                     num_sms, shmem_instance_id=0):
-      - explicit alternative for setup-frozen INT64 [epn] canonical pointers;
+      - explicit alternative for setup-frozen INT64 [local_expert_count]
+        canonical pointers;
         no method or launcher selects this contract by inspecting dtype.
       - targets are ordinary local contiguous FP32 [H,H'] matrices, disjoint,
         address-stable and kept alive by the caller until completion.
@@ -318,9 +318,7 @@ class GradReduceOp(KernelOp):
         # full_grad_home is this rank's physical epn-row owner chunk;
         # reduce_buffer is this rank's B-row symmetric contribution chunk.
         R = int(ctx["R"]); E = int(ctx["E"]); B = int(ctx["B"])
-        if R <= 0 or E % R:
-            raise RuntimeError(f"invalid expert layout for grad reduce: E={E}, R={R}")
-        epn = E // R
+        epn = int(ctx["epn"])
         H = int(full_grad_home.shape[1])
         H_prime = int(full_grad_home.shape[2])
         _collect_inputs(
@@ -362,22 +360,21 @@ class GradReduceOp(KernelOp):
             meta_stride=0,
             barrier_off=0,
             grid_sync_bar=None,
+            num_experts=E,
         )
 
     def compute_targets(self, ctx, target_ptrs, reduce_buffer, experts_to_copy,
                         rank, num_sms, shmem_instance_id: int = 0):
         """Reduce symmetric slots into explicitly supplied canonical pointers."""
         R = int(ctx["R"]); E = int(ctx["E"]); B = int(ctx["B"])
-        if R <= 0 or E % R:
-            raise RuntimeError(f"invalid expert layout for grad reduce: E={E}, R={R}")
-        epn = E // R
+        local_count = int(ctx["local_expert_count"])
         if reduce_buffer.ndim != 3:
             raise ValueError("GradReduceOp.compute_targets: reduce_buffer must be [B,H,H_prime]")
         H, H_prime = map(int, reduce_buffer.shape[1:])
         _collect_inputs(
             "GradReduceOp.compute_targets",
             tensors=(
-                ("canonical target pointers", target_ptrs, [epn], torch.int64),
+                ("canonical target pointers", target_ptrs, [local_count], torch.int64),
                 ("reduce_buffer", reduce_buffer, [B, H, H_prime], torch.float32),
                 ("experts_to_copy", experts_to_copy, [R, B], torch.int32),
             ),
@@ -388,4 +385,4 @@ class GradReduceOp(KernelOp):
         launch_args = {} if workspace is None else {'udma_workspace': workspace}
         launch_grad_reduce_targets(
             target_ptrs, reduce_buffer, experts_to_copy,
-            rank=int(rank), num_sms=int(num_sms), **launch_args)
+            rank=int(rank), num_sms=int(num_sms), num_experts=E, **launch_args)

@@ -2,6 +2,8 @@
 
 import torch
 
+from moonep.expert_layout import ExpertLayout
+
 
 def generate_topk_routing(S, K, E, R, bias_ratio, dev, seed, rank=0, all_ranks=False):
     """Generate topk_experts and tokens_per_expert with benchmark semantics.
@@ -47,13 +49,26 @@ def _generate_rank_routing(S, K, E, R, bias_ratio, dev, seed, rank):
     g_shared = torch.Generator(device=dev).manual_seed(seed)
     g_local = torch.Generator(device=dev).manual_seed(rank)
     if bias_ratio == 0.0:
-        epn = E // R
+        layout = ExpertLayout.create(E, R)
+        epn = layout.slots
         toks = torch.arange(S, device=dev)
         ks = torch.arange(K, device=dev)
         target_rank = (toks[:, None] + ks[None, :]) % R
-        target_local = ((toks[:, None] // R) + ks[None, :]) % epn
-        perm = torch.randperm(epn, device=dev, generator=g_local)
-        topk = (target_rank * epn + perm[target_local]).to(torch.int32)
+        counts = torch.tensor(
+            [layout.count(r) for r in range(R)], device=dev
+        )
+        target_rank = torch.where(
+            counts[target_rank] > 0, target_rank, torch.zeros_like(target_rank)
+        )
+        target_local = ((toks[:, None] // R) + ks[None, :]) % counts.clamp_min(1)[target_rank]
+        if layout.remainder == 0:
+            perm = torch.randperm(epn, device=dev, generator=g_local)
+            topk = (target_rank * epn + perm[target_local]).to(torch.int32)
+        else:
+            begins = torch.tensor(
+                [layout.begin(r) for r in range(R)], device=dev
+            )
+            topk = (begins[target_rank] + target_local).to(torch.int32)
     else:
         logits = torch.exp(torch.normal(
             mean=0.0, std=bias_ratio, size=(E,), device=dev, generator=g_shared

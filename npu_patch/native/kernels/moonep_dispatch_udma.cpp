@@ -277,8 +277,11 @@ __aicore__ inline void SyncActiveAivs(uint32_t aiv_index, uint32_t active_aiv_co
 // Below 16P all ranks form one group; larger sizes keep splitting into 16-rank groups.
 __aicore__ inline uint32_t GetDispatchGroupWidth(int32_t world_size)
 {
-    return world_size < static_cast<int32_t>(kMaxDispatchGroupWidth) ?
-        static_cast<uint32_t>(world_size) : kMaxDispatchGroupWidth;
+    return world_size < static_cast<int32_t>(kMaxDispatchGroupWidth)
+        ? static_cast<uint32_t>(world_size)
+        : (world_size % static_cast<int32_t>(kMaxDispatchGroupWidth) == 0
+            ? kMaxDispatchGroupWidth
+            : kMaxDispatchGroupWidth / 2);
 }
 
 // Group flow control requires an even rank count and an exact partition into equal-width

@@ -201,6 +201,27 @@ PLANNING_CASES = [
         token_padding=8,
         routing="single_expert",
     ),
+    KernelCase(
+        "uneven_24_ep16",
+        S=17, K=3, epn=2, total_experts=24, H=16, num_sms=8,
+        token_padding=8, min_R=16, max_R=16,
+    ),
+    KernelCase(
+        "uneven_896_ep120",
+        S=32, K=8, epn=8, total_experts=896, H=16, num_sms=32,
+        token_padding=8, routing="biased", bias_ratio=1.0,
+        min_R=120, max_R=120,
+    ),
+    KernelCase(
+        "uneven_144_ep136",
+        S=16, K=4, epn=2, total_experts=144, H=16, num_sms=8,
+        token_padding=8, min_R=136, max_R=136,
+    ),
+    KernelCase(
+        "more_ranks_than_experts",
+        S=16, K=4, epn=1, total_experts=8, H=16, num_sms=8,
+        token_padding=8, min_R=16, max_R=16,
+    ),
 ]
 
 

@@ -3,6 +3,8 @@
 #include "kernel_operator.h"
 #include "shmem.h"
 
+#include "ascend_moonep/kernels/expert_layout.h"
+
 #include "ascend_moonep/kernels/types.h"
 #include "opdev/bfloat16.h"
 
@@ -64,7 +66,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void prefetch_wei
         reinterpret_cast<__gm__ int32_t*>(experts_to_copy_addr);
 
     const int32_t ranks = aclshmem_n_pes();
-    const int64_t epn = (E + ranks - 1) / ranks;
     const int32_t block = AivWorkerIndex();
     const int32_t block_count = GetBlockNum();
     const int32_t expert_tab_bytes = static_cast<int32_t>(
@@ -73,7 +74,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void prefetch_wei
         kUbExpertTabOffset + expert_tab_bytes, kUbAlignBytes);
     const int32_t ub_bytes =
         kCannShmemInternalUbStartBytes - data_offset;
-    if (ub_bytes <= 0 || ranks <= 0 || epn <= 0) {
+    if (ub_bytes <= 0 || ranks <= 0 || E <= 0) {
         return;
     }
 
@@ -125,8 +126,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void prefetch_wei
         const int64_t row = chunk * rows_per_chunk;
         const int64_t rows = (row + rows_per_chunk <= H) ?
             rows_per_chunk : H - row;
-        const int32_t owner = expert / epn;
-        const int32_t local_expert = expert % epn;
+        const int32_t owner = ascend_moonep::ExpertOwner(expert, E, ranks);
+        const int32_t local_expert =
+            expert - ascend_moonep::ExpertBegin(owner, E, ranks);
         // Each PE owns an [ceil(E/R) + B, H, Hp] allocation.  The SHMEM MTE
         // get resolves the peer base from the local symmetric source and owner.
         const int64_t source =

@@ -82,7 +82,7 @@ FLOWS = ("planning", "dispatch_fwd", "dispatch_bwd", "combine_fwd", "combine_bwd
 
 def build_configs(ep: int, experts: int | None):
     E = experts or TOTAL_EXPERTS
-    assert E % ep == 0, f"E ({E}) must be divisible by ep ({ep})"
+    assert E > 0
     configs = []
     for H in HIDDENS:
         for K in TOPKS:

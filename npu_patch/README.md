@@ -231,7 +231,7 @@ from moonep import Buffer, ShmemRuntime
 dist.init_process_group(backend="hccl")
 R = dist.get_world_size()
 E, S, H, K = 64, 4096, 256, 16
-epn = E // R
+epn = (E + R - 1) // R
 B = epn                    # prefetch / 归约槽位数，默认等于 epn
 
 # 1. 构造 Buffer（此时仅登记 VMM descriptor，shmem 尚未 init）
@@ -312,7 +312,7 @@ descriptor 注册表并在首次算子调用时翻译成对称基址，
   `source_offset` 为逐投影偏置（gate/up/down 取 0/1/2）：
 
   ```python
-  B = E // R                            # prefetch / 归约槽位数，默认等于 epn
+  B = (E + R - 1) // R                  # prefetch / 归约槽位数，默认等于最大本地专家数
   full_weight = create_full_weight(E, B, H, Hp, rank, R, remote_expert,
                                    source_offset=source_offset,
                                    dtype=torch.bfloat16,

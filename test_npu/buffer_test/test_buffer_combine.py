@@ -90,7 +90,7 @@ def run_case(rank, local_rank, R, case, use_udma: bool = True):
     S, H, K, E = case["S"], case["H"], case["K"], case["E"]
     bias = case["bias"]
     seed = case.get("seed", 1234)
-    assert E % R == 0 and K <= E
+    assert K <= E
 
     buffer = None
     try:

@@ -77,6 +77,7 @@ void GradReduce(
     torch::Tensor reduce_buffers,
     torch::Tensor experts_to_copy,
     int64_t epn,
+    int64_t num_experts,
     int64_t hidden,
     int64_t projection,
     int64_t ranks,
@@ -108,9 +109,10 @@ void GradReduce(
         rank,
         blocks);
     TORCH_CHECK(
-        epn > 0,
-        "epn must be positive");
+        epn > 0 && num_experts > 0,
+        "epn and num_experts must be positive");
     CheckInt32(epn, "epn");
+    CheckInt32(num_experts, "num_experts");
     if (use_udma) {
 #if defined(ASCEND_MOONEP_UDMA)
         torch::Tensor workspace = torch::empty(512 * 1024 * (blocks * 2), expert_grads.options());
@@ -121,6 +123,7 @@ void GradReduce(
             workspace.data_ptr(),
             experts_to_copy.data_ptr<int32_t>(),
             static_cast<int32_t>(epn),
+            static_cast<int32_t>(num_experts),
             static_cast<int32_t>(hidden),
             static_cast<int32_t>(projection),
             static_cast<int32_t>(ranks),
@@ -140,6 +143,7 @@ void GradReduce(
             reduce_buffers.data_ptr(),
             experts_to_copy.data_ptr<int32_t>(),
             static_cast<int32_t>(epn),
+            static_cast<int32_t>(num_experts),
             static_cast<int32_t>(hidden),
             static_cast<int32_t>(projection),
             static_cast<int32_t>(ranks),
@@ -155,6 +159,7 @@ void GradReduceTargets(
     torch::Tensor reduce_buffers,
     torch::Tensor experts_to_copy,
     int64_t epn,
+    int64_t num_experts,
     int64_t hidden,
     int64_t projection,
     int64_t ranks,
@@ -178,8 +183,10 @@ void GradReduceTargets(
         "target_ptrs and reduce_buffers must be on the same device");
     CheckCommon(reduce_buffers, experts_to_copy, hidden, projection,
                 ranks, slots, rank, blocks);
-    TORCH_CHECK(epn > 0, "epn must be positive");
+    TORCH_CHECK(epn >= 0 && num_experts > 0,
+                "epn must be nonnegative and num_experts must be positive");
     CheckInt32(epn, "epn");
+    CheckInt32(num_experts, "num_experts");
 
     if (use_udma) {
         TORCH_CHECK(udma_workspace.defined(), "UDMA grad_reduce requires setup-owned workspace");
@@ -209,6 +216,7 @@ void GradReduceTargets(
             udma_workspace.data_ptr(),
             experts_to_copy.data_ptr<int32_t>(),
             static_cast<int32_t>(epn),
+            static_cast<int32_t>(num_experts),
             static_cast<int32_t>(hidden),
             static_cast<int32_t>(projection),
             static_cast<int32_t>(ranks),
@@ -224,6 +232,7 @@ void GradReduceTargets(
             reduce_buffers.data_ptr(),
             experts_to_copy.data_ptr<int32_t>(),
             static_cast<int32_t>(epn),
+            static_cast<int32_t>(num_experts),
             static_cast<int32_t>(hidden),
             static_cast<int32_t>(projection),
             static_cast<int32_t>(ranks),

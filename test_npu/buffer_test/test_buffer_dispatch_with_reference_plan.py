@@ -241,7 +241,6 @@ def run_case(rank: int, local_rank: int, R: int, case: dict, use_udma: bool = Tr
     bias = case["bias"]
     with_weights = case["weights"]
     seed = case.get("seed", 1234)
-    assert E % R == 0, f"E={E} must be divisible by R={R}"
     assert K <= E
     assert H % 8 == 0 and H * 2 <= 128 * 1024
 

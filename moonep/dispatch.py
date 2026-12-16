@@ -790,7 +790,7 @@ def _check_dispatch_plan(ctx: dict, hidden_sh: torch.Tensor, plan: MoonEPCommPla
     N = S * K
     R = int(ctx['R'])
     E = int(ctx['E'])
-    epn = E // R
+    epn = int(ctx['epn'])
     NvS = int(ctx['NvS'])
     dev = hidden_sh.device
 
@@ -877,7 +877,7 @@ def launch_dispatch(
     S = int(ctx['S'])
     K = int(ctx['K'])
     E = int(ctx['E'])
-    epn = E // R
+    epn = int(ctx['epn'])
 
     assert hidden_sh.dtype == torch.bfloat16 and hidden_sh.is_contiguous(), \
         "hidden_sh must be contiguous bf16"

@@ -13,7 +13,6 @@ namespace {
 
 constexpr int64_t kMinPlanningCores = 8;
 constexpr int64_t kMaxPlanningCores = 56;
-constexpr int64_t kMaxPlanningRanks = 1024;
 constexpr int64_t kInt32Bytes = 4;
 constexpr int64_t kUbAlignBytes = 32;
 constexpr int64_t kAlignElems = kUbAlignBytes / kInt32Bytes;
@@ -208,11 +207,6 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
     TORCH_CHECK(num_topk > 0, "num_topk must be positive");
     TORCH_CHECK(num_experts > 0, "num_experts must be positive");
     TORCH_CHECK(world_size > 0, "world_size must be positive");
-    TORCH_CHECK(world_size <= kMaxPlanningRanks,
-                "planning world_size must be at most ", kMaxPlanningRanks,
-                ", got ", world_size);
-    TORCH_CHECK(num_experts % world_size == 0,
-                "num_experts must be divisible by world_size");
     TORCH_CHECK(core_num >= kMinPlanningCores && core_num <= kMaxPlanningCores,
                 "planning core_num must be in [8, 56], got ", core_num);
 
@@ -226,7 +220,7 @@ PlanningWorkspaceLayout MakePlanningWorkspaceLayout(
         CheckedMul(world_size, route_count, "encoded dst range") <
             (int64_t{1} << 31),
         "world_size * num_tokens * num_topk must be less than 2^31");
-    const int64_t epn = num_experts / world_size;
+    const int64_t epn = (num_experts + world_size - 1) / world_size;
     const int64_t prefetch_scratch_elems =
         std::max(epn, kPrefetchSimtMaxThreads);
     const int64_t prefetch_layout_ub_bytes =
@@ -475,11 +469,10 @@ void Planning(
     TORCH_CHECK(num_max_tokens_per_rank > 0,
                 "num_max_tokens_per_rank must be positive");
     TORCH_CHECK(num_prefetch_slots > 0, "num_prefetch_slots must be positive");
-    TORCH_CHECK(num_experts % world_size == 0,
-                "num_experts must be divisible by world_size");
     TORCH_CHECK(rank >= 0 && rank < world_size, "rank must be in [0, world_size)");
-    TORCH_CHECK(num_prefetch_slots == num_experts / world_size,
-                "planning requires num_prefetch_slots == num_experts / world_size");
+    const int64_t expert_slots = (num_experts + world_size - 1) / world_size;
+    TORCH_CHECK(num_prefetch_slots == expert_slots,
+                "planning requires num_prefetch_slots == ceil(num_experts / world_size)");
     const int64_t route_count = CheckedMul(num_tokens, num_topk, "route count");
     for (const auto value : {
              num_tokens, num_topk, num_experts, num_max_tokens_per_rank,
@@ -545,7 +538,7 @@ void Planning(
     tiling.owner_reduce_tile_elems = static_cast<uint32_t>(
         SelectOwnerReduceTileElems(
             world_size,
-            num_experts / world_size,
+            (num_experts + world_size - 1) / world_size,
             core_num,
             static_cast<int64_t>(kPlanningUbSizeBytes)));
     tiling.reserved = 0;

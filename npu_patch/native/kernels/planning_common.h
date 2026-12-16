@@ -24,6 +24,7 @@
 #include "shmem.h"
 
 #include "ascend_moonep/kernels/arch_config.h"
+#include "ascend_moonep/kernels/expert_layout.h"
 #include "ascend_moonep/kernels/launch.h"
 #include "ascend_moonep/kernels/types.h"
 
@@ -33,7 +34,6 @@ namespace planning {
 constexpr int32_t kFillTileElems = 1024; // 需要32B对齐
 constexpr int32_t kInt32Bytes = 4;
 constexpr int32_t kMaxPlanningCores = 56;
-constexpr int32_t kMaxPlanningRanks = 1024;
 constexpr int32_t kPlanningUbSizeBytes =
     static_cast<int32_t>(ascend_moonep::kPlanningUbSizeBytes);
 constexpr int32_t kCoreCursorSimtMaxThreads = 256;
@@ -47,6 +47,7 @@ constexpr int32_t kSourceDupInboxSlotElems = 8;
 constexpr int32_t kPrefetchSimtMaxThreads = 1024;
 constexpr int32_t kPrefetchSimtItemsPerThread = 32;
 constexpr int32_t kRouteHistogramTileElems = 4096;
+
 constexpr int32_t kTpeReduceExpertsPerCore = 64;
 constexpr int32_t kOwnerReduceTotalBytes = 32;
 constexpr int32_t kTpeReduceRegRowBytes =
@@ -73,9 +74,6 @@ static_assert(
 static_assert(kOwnerReduceTotalBytes % 32 == 0);
 static_assert(kTpeReduceRegRowBytes == 256);
 static_assert(
-    kTpeReduceRegRowBytes + kMaxPlanningRanks * 32 <=
-    kPlanningUbSizeBytes);
-static_assert(
     (kMaxPlanningCores + 1) * 32 + kCoreCursorThreadPrefixBytes +
             kCoreCursorCarryBytes <=
         kPlanningUbSizeBytes);
@@ -83,9 +81,6 @@ static_assert(kCoreCursorThreadPrefixBytes % 32 == 0);
 static_assert(kCoreCursorCarryBytes % 32 == 0);
 static_assert(kCursorWorkerScratchRowElems * kInt32Bytes == 32);
 static_assert(kSourceDupInboxSlotElems * kInt32Bytes == 32);
-static_assert(
-    kMaxPlanningRanks * kSourceDupInboxSlotElems * kInt32Bytes + 32 <=
-    kPlanningUbSizeBytes);
 
 // Pointer fields are int32 element offsets from the single UB workspace base.
 
@@ -668,7 +663,8 @@ __aicore__ inline void InitPlanningKernelState(
     state.max_tokens_per_rank =
         static_cast<int32_t>(tiling.num_max_tokens_per_rank);
     state.prefetch_count = static_cast<int32_t>(tiling.num_prefetch_slots);
-    state.experts_per_rank = state.expert_count / state.rank_count;
+    state.experts_per_rank =
+        (state.expert_count + state.rank_count - 1) / state.rank_count;
     state.route_items = state.token_count * state.topk;
     state.tpe_offset = static_cast<int32_t>(tiling.symmetric_tpe_offset);
     state.count_inbox_offset = static_cast<int32_t>(

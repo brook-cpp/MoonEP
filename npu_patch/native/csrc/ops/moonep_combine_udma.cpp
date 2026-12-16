@@ -65,9 +65,9 @@ void MoonEPUdmaCombine(
     TORCH_CHECK(
         R == 1 ||
             (R % 2 == 0 &&
-             (R <= kMaxGroupWidth || R % kMaxGroupWidth == 0)),
+             (R <= kMaxGroupWidth || R % (kMaxGroupWidth / 2) == 0)),
         "grouped MoonEP UDMA combine requires R=1, an even R<=16, "
-        "or an R divisible by 16");
+        "or an R divisible by 8");
     constexpr int64_t kHiddenUbBytes = 128 * 1024;
     constexpr int64_t kFullRowDbBytesPerElement = 16;
     TORCH_CHECK(

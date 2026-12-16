@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import torch
 
+from moonep.expert_layout import ExpertLayout
+
 # Bound the [chunk, R] destination-search workspace of the route model: a
 # 65536-route chunk is 4 MiB of int64 boundaries for R=8.
 _ROUTE_CHUNK = 65536
@@ -55,10 +57,14 @@ def policy_alloc(
     rank has capacity ``NvS``.  Home overload is drained into the ranks with
     the most free capacity (exactly ``MoonEP/planing_reference``).
     """
-    epn = E // R
+    layout = ExpertLayout.create(E, R)
+    epn = layout.slots
     tpe_all = tpe_all.to(torch.int64)
     expert_count = tpe_all.sum(0)
-    group_tokens = expert_count.view(R, epn).sum(1)
+    group_tokens = torch.stack([
+        expert_count[layout.begin(r):layout.begin(r) + layout.count(r)].sum()
+        for r in range(R)
+    ])
     balance = group_tokens - NvS
 
     # z[h, d]: tokens home group h sends to destination rank d.
@@ -75,11 +81,13 @@ def policy_alloc(
 
     alloc = torch.zeros(E, R, dtype=torch.int64)
     for e in range(E):
-        alloc[e, e // epn] = expert_count[e]
+        alloc[e, layout.owner(e)] = expert_count[e]
 
     for h in range(R):
-        expert_base = h * epn
-        remaining = expert_count[expert_base:expert_base + epn].clone()
+        expert_base = layout.begin(h)
+        remaining = expert_count[
+            expert_base:expert_base + layout.count(h)
+        ].clone()
         quotas = z[h].clone()
         while True:
             d = int(quotas.argmax())
@@ -104,12 +112,12 @@ def prefetch_experts(
     alloc: torch.Tensor, R: int, E: int, B: int
 ) -> torch.Tensor:
     """Expected ``[R, B]`` prefetch slot table (``-1`` = idle slot)."""
-    epn = E // R
+    layout = ExpertLayout.create(E, R)
     out = torch.full((R, B), -1, dtype=torch.int64)
     counts = alloc.tolist()
     for d in range(R):
-        local_start = d * epn
-        local_end = local_start + epn
+        local_start = layout.begin(d)
+        local_end = local_start + layout.count(d)
         remote = [
             (counts[e][d], e)
             for e in range(E)
@@ -137,14 +145,14 @@ def plan_layout(
     """
     cu = torch.zeros(R, E + B, dtype=torch.int64)
     expert_off = torch.zeros(R, E, dtype=torch.int64)
-    epn = E // R
+    layout = ExpertLayout.create(E, R)
     for d in range(R):
         start = 0
         prefetched = {
             int(v) for v in experts_to_copy[d].tolist() if v >= 0
         }
-        local_start = d * epn
-        local_end = local_start + epn
+        local_start = layout.begin(d)
+        local_end = local_start + layout.count(d)
         for g in range(E + B):
             if g < E:
                 expert = g
@@ -366,7 +374,7 @@ def plan_expectation(
     tpe_all = tpe_all.to(torch.int64)
     R, S, K = topk_all.shape
     E = int(tpe_all.shape[1])
-    B = E // R
+    B = (E + R - 1) // R
 
     alloc = policy_alloc(tpe_all, R, E, NvS)
     experts_to_copy = prefetch_experts(alloc, R, E, B)

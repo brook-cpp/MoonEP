@@ -129,7 +129,7 @@ int64_t CheckPushProjection(const torch::Tensor& source, const torch::Tensor& sl
                 plan.scalar_type() == torch::kInt32 && slots.dim() == 3 && plan.dim() == 2,
                 "expected BF16 slots[B,M,N] and INT32 plan[EP,B]");
     const int64_t ep = plan.size(0);
-    TORCH_CHECK(ep > 0 && ep == aclshmem_n_pes() && local_experts > 0 &&
+    TORCH_CHECK(ep > 0 && ep == aclshmem_n_pes() && local_experts >= 0 &&
                 local_experts <= INT32_MAX / ep,
                 "local expert count or SHMEM topology differs");
     TORCH_CHECK(plan.size(1) == slots.size(0) && slots.size(0) > 0 &&
@@ -142,7 +142,8 @@ int64_t CheckPushProjection(const torch::Tensor& source, const torch::Tensor& sl
 }
 
 torch::Tensor LaunchPrefetchPushPointers(torch::Tensor pointers, torch::Tensor slots,
-    torch::Tensor plan, int64_t local_experts, bool use_udma, int64_t num_sms) {
+    torch::Tensor plan, int64_t local_experts, int64_t num_experts,
+    bool use_udma, int64_t num_sms) {
     if (use_udma) {
         TORCH_CHECK(prefetch_pointer_push_udma_available() == 1,
                     "URMA pointer PUSH unavailable; no MTE fallback");
@@ -151,6 +152,7 @@ torch::Tensor LaunchPrefetchPushPointers(torch::Tensor pointers, torch::Tensor s
                     "MTE pointer prefetch num_sms must be a positive int32");
     }
     const int64_t elements = CheckPushProjection(pointers, slots, plan, local_experts, use_udma);
+    TORCH_CHECK(num_experts > 0, "num_experts must be positive");
     TORCH_CHECK(pointers.scalar_type() == torch::kInt64 && pointers.dim() == 1 &&
                 pointers.numel() == local_experts, "expected INT64 pointer table[L]");
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
@@ -160,12 +162,13 @@ torch::Tensor LaunchPrefetchPushPointers(torch::Tensor pointers, torch::Tensor s
             reinterpret_cast<uint8_t*>(pointers.data_ptr()),
             reinterpret_cast<uint8_t*>(slots.data_ptr()),
             reinterpret_cast<uint8_t*>(plan.data_ptr()),
-            local_experts * plan.size(0), elements, slots.size(0)));
+            num_experts, elements, slots.size(0)));
     } else {
         ASCEND_MOONEP_CHECK_ACL(moonep_prefetch_pointer_push_mte(stream,
             reinterpret_cast<const uint64_t*>(pointers.data_ptr<int64_t>()),
             slots.data_ptr(), plan.data_ptr<int32_t>(), elements,
-            static_cast<int32_t>(local_experts), static_cast<int32_t>(plan.size(0)),
+            static_cast<int32_t>(num_experts), static_cast<int32_t>(local_experts),
+            static_cast<int32_t>(plan.size(0)),
             static_cast<int32_t>(slots.size(0)), static_cast<int32_t>(aclshmem_my_pe()),
             static_cast<int32_t>(num_sms)));
     }

@@ -167,6 +167,8 @@ class PrefetchKernel:
         meta_ptr: cute.Pointer,             # int32 [R * meta_stride]
         bar_ptr: cute.Pointer,              # int32 [1]
         rank: Int32,
+        expert_begin: Int32,
+        local_expert_count: Int32,
         barrier_off: Int32,
         stream: cuda.CUstream,
     ):
@@ -215,6 +217,8 @@ class PrefetchKernel:
             meta,
             bar,
             rank,
+            expert_begin,
+            local_expert_count,
             barrier_off,
         ).launch(
             grid=(self.num_sms, 1, 1),
@@ -235,6 +239,8 @@ class PrefetchKernel:
         meta: cute.Tensor,
         bar: cute.Tensor,
         rank: Int32,
+        expert_begin: Int32,
+        local_expert_count: Int32,
         barrier_off: Int32,
     ):
         EPN = cutlass.const_expr(self.EPN)
@@ -311,22 +317,14 @@ class PrefetchKernel:
             tx_count=TILE_BYTES,
         )
 
-        rank_epn = rank * EPN
-
-        # ---- prescan experts once (parallel): bucket slots per local expert.
-        # A single-thread gmem scan of all R*EPN entries is bottlenecked by a
-        # serial load latency chain, so it must be cooperative: stage the
-        # table to smem with all threads, count with cta atomics, then have
-        # warp 0 fill slist chunk-by-chunk with match_any so the final order
-        # stays rb-ascending (bitwise-identical to the serial scan).
         for i in cutlass.range(tidx, R * EPN, self.NUM_THREADS, unroll=1):
-            sexp[i] = experts[i] - rank_epn
+            sexp[i] = experts[i] - expert_begin
         for i in cutlass.range(tidx, EPN + 1, self.NUM_THREADS, unroll=1):
             off[i] = Int32(0)
         cute.arch.sync_threads()
         for i in cutlass.range(tidx, R * EPN, self.NUM_THREADS, unroll=1):
             e = sexp[i]
-            if e >= Int32(0) and e < Int32(EPN):
+            if e >= Int32(0) and e < local_expert_count:
                 cute.arch.atomic_add(off.iterator + (e + Int32(1)), Int32(1), scope="cta")
         cute.arch.sync_threads()
         if tidx == Int32(0):
@@ -353,7 +351,7 @@ class PrefetchKernel:
                 local_expert = Int32(EPN)
                 if rb < Int32(R * EPN):
                     e = sexp[rb]
-                    if e >= Int32(0) and e < Int32(EPN):
+                    if e >= Int32(0) and e < local_expert_count:
                         local_expert = e
                 peers = match_any_b32(local_expert)
                 cell = cur.iterator + local_expert
@@ -517,6 +515,8 @@ def _get_compiled(
         i32_ptr,
         Int32(0),
         Int32(0),
+        Int32(0),
+        Int32(0),
         stream_arg,
     )
 
@@ -640,6 +640,8 @@ def launch_prefetch(
     barrier_off: int,
     grid_sync_bar: torch.Tensor,
     scales: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None,
+    expert_begin: int | None = None,
+    local_expert_count: int | None = None,
 ):
     """Launch one fused owner-push prefetch for all weight/scale tensors.
 
@@ -661,6 +663,10 @@ def launch_prefetch(
     assert local_weights[0].ndim == 3 and prefetch_buffers[0].ndim == 4
     EPN = int(local_weights[0].shape[0])
     R = int(prefetch_buffers[0].shape[0])
+    if expert_begin is None:
+        expert_begin = rank * EPN
+    if local_expert_count is None:
+        local_expert_count = EPN
     device_index = prefetch_buffers[0].device.index
     assert device_index is not None, "prefetch buffers must be CUDA tensors"
 
@@ -734,5 +740,6 @@ def launch_prefetch(
 
     compiled(
         local_ptrs, pool_ptrs, experts_ptr, meta_ptr, bar_ptr,
-        Int32(int(rank)), Int32(int(barrier_off)), stream,
+        Int32(int(rank)), Int32(int(expert_begin)),
+        Int32(int(local_expert_count)), Int32(int(barrier_off)), stream,
     )

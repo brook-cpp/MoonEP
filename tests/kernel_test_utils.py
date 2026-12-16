@@ -6,6 +6,7 @@ import torch
 import torch.distributed as dist
 
 from tests.generate_topk_routing import generate_topk_routing
+from moonep.expert_layout import ExpertLayout
 
 
 DEFAULT_TOKEN_PADDING = 128
@@ -35,9 +36,10 @@ class KernelCase:
     seed: int = 42
     min_R: int = 1
     max_R: int | None = None
+    total_experts: int | None = None
 
     def E(self, R):
-        return R * self.epn
+        return self.total_experts if self.total_experts is not None else R * self.epn
 
 
 def case_params(cases):
@@ -94,16 +96,25 @@ def make_topk(case, rank, R):
     s = torch.arange(case.S, device=dev)[:, None]
     k = torch.arange(case.K, device=dev)[None, :]
     epn = case.epn
+    expert_layout = ExpertLayout.create(E, R)
 
     if case.routing == "all_local":
-        topk = rank * epn + ((s + k) % epn)
+        home = rank if expert_layout.count(rank) else 0
+        topk = expert_layout.begin(home) + ((s + k) % expert_layout.count(home))
     elif case.routing == "all_remote":
         remote_rank = (rank + 1) % R
-        topk = remote_rank * epn + ((s + k) % epn)
+        while expert_layout.count(remote_rank) == 0:
+            remote_rank = (remote_rank + 1) % R
+        topk = expert_layout.begin(remote_rank) + (
+            (s + k) % expert_layout.count(remote_rank)
+        )
     elif case.routing == "single_expert":
         topk = torch.zeros((case.S, case.K), dtype=torch.long, device=dev)
     elif case.routing == "duplicate_topk":
-        expert = ((rank + 1) % R) * epn
+        remote_rank = (rank + 1) % R
+        while expert_layout.count(remote_rank) == 0:
+            remote_rank = (remote_rank + 1) % R
+        expert = expert_layout.begin(remote_rank)
         topk = torch.full((case.S, case.K), expert, dtype=torch.long, device=dev)
     else:
         raise ValueError(f"unknown routing pattern: {case.routing}")
@@ -325,7 +336,7 @@ def planning_invariant_errors(case, ctx, dst, cu_seqlens, experts_to_copy):
     errors = []
     R = int(ctx["R"])
     E = int(ctx["E"])
-    epn = E // R
+    epn = int(ctx["epn"])
     NvS = int(ctx["NvS"])
     N = case.S * case.K
 

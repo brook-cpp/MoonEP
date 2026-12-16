@@ -100,6 +100,8 @@ class GradReduceKernel:
         meta_ptr: cute.Pointer,           # int32 [R*meta_stride] (barrier)
         bar_ptr: cute.Pointer,            # int32 [1] grid barrier counter
         rank: Int32,
+        expert_begin: Int32,
+        local_expert_count: Int32,
         barrier_off: Int32,
         stream: cuda.CUstream,
     ):
@@ -140,7 +142,7 @@ class GradReduceKernel:
 
         self.kernel(expert_grad, reduce_buf,
                     tma_g2s_red, tma_red, experts, meta, bar,
-                    rank, barrier_off).launch(
+                    rank, expert_begin, local_expert_count, barrier_off).launch(
             grid=(self.num_sms, 1, 1),
             block=(self.NUM_THREADS, 1, 1),
             smem=self._smem_bytes(),
@@ -159,6 +161,8 @@ class GradReduceKernel:
         meta: cute.Tensor,
         bar: cute.Tensor,
         rank: Int32,
+        expert_begin: Int32,
+        local_expert_count: Int32,
         barrier_off: Int32,
     ):
         EPN = cutlass.const_expr(self.EPN)
@@ -210,16 +214,8 @@ class GradReduceKernel:
         clist = smem.allocate_tensor(Int32, cute.make_layout((EPN,)), byte_alignment=16)
         ccnt = smem.allocate_tensor(Int32, cute.make_layout((1,)), byte_alignment=16)
 
-        rank_epn = rank * EPN
-
-        # ---- prescan experts once (parallel): bucket slots per local expert.
-        # A single-thread gmem scan of all R*EPN entries is bottlenecked by a
-        # serial load latency chain, so it must be cooperative: stage the
-        # table to smem with all threads, count with cta atomics, then have
-        # warp 0 fill slist chunk-by-chunk with match_any so the final order
-        # stays rb-ascending (bitwise-identical to the serial scan).
         for i in cutlass.range(tidx, R * EPN, self.NUM_THREADS, unroll=1):
-            sexp[i] = experts[i] - rank_epn
+            sexp[i] = experts[i] - expert_begin
         for i in cutlass.range(tidx, EPN + 1, self.NUM_THREADS, unroll=1):
             off[i] = Int32(0)
         if tidx == 0:
@@ -227,12 +223,12 @@ class GradReduceKernel:
         cute.arch.sync_threads()
         for i in cutlass.range(tidx, R * EPN, self.NUM_THREADS, unroll=1):
             e = sexp[i]
-            if e >= Int32(0) and e < Int32(EPN):
+            if e >= Int32(0) and e < local_expert_count:
                 cute.arch.atomic_add(off.iterator + (e + Int32(1)), Int32(1),
                                      scope="cta")
         # this rank's own consumed slots (experts[rank,b] >= 0), unordered.
         for b in cutlass.range(tidx, EPN, self.NUM_THREADS, unroll=1):
-            if sexp[rank * EPN + b] >= Int32(0) - rank_epn:
+            if sexp[rank * EPN + b] >= Int32(0) - expert_begin:
                 pos = cute.arch.atomic_add(ccnt.iterator, Int32(1), scope="cta")
                 clist[pos] = Int32(b)
         cute.arch.sync_threads()
@@ -261,7 +257,7 @@ class GradReduceKernel:
                 e = Int32(EPN)
                 if rb < Int32(R * EPN):
                     ee = sexp[rb]
-                    if ee >= Int32(0) and ee < Int32(EPN):
+                    if ee >= Int32(0) and ee < local_expert_count:
                         e = ee
                 peers = match_any_b32(e)
                 cell = cur.iterator + e
@@ -430,6 +426,8 @@ def _get_compiled(
         i32_ptr,
         Int32(0),
         Int32(0),
+        Int32(0),
+        Int32(0),
         stream_arg,
     )
 
@@ -444,13 +442,15 @@ def launch_grad_reduce(
     meta_stride: int,
     barrier_off: int,
     grid_sync_bar: torch.Tensor,
+    expert_begin: int | None = None,
+    local_expert_count: int | None = None,
 ) -> None:
     """Launch remote expert grad reduction.
 
     Args:
         local_expert_grads: contiguous fp32 tensor shaped [epn, H, H'].
             Global expert ids owned by this rank are mapped to local rows by
-            subtracting ``rank * epn``.
+            subtracting ``expert_begin``. Only ``local_expert_count`` rows are active.
         reduce_buffers: fp32 tensor shaped [R, epn, H, H'], contiguous
             within each rank with optional padding between ranks.
             Slots whose ``experts_to_copy[r, b]`` belongs to this rank's owner
@@ -488,6 +488,10 @@ def launch_grad_reduce(
 
     rank_stride = int(reduce_buffers.stride(0))
     epn, H, Hp = (int(x) for x in local_expert_grads.shape)
+    if expert_begin is None:
+        expert_begin = rank * epn
+    if local_expert_count is None:
+        local_expert_count = epn
     R, _, buf_H, buf_Hp = (int(x) for x in reduce_buffers.shape)
     assert tuple(reduce_buffers.shape[:2]) == (R, epn), \
         f"reduce_buffers must have leading shape [R, epn]=[{R}, {epn}]"
@@ -540,4 +544,5 @@ def launch_grad_reduce(
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
     compiled(grad_ptr, reduce_ptr, experts_ptr, meta_ptr, bar_ptr,
-             Int32(int(rank)), Int32(int(barrier_off)), stream)
+             Int32(int(rank)), Int32(int(expert_begin)),
+             Int32(int(local_expert_count)), Int32(int(barrier_off)), stream)

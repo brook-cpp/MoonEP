@@ -85,8 +85,7 @@ class InterRankSyncKernel:
 
 def _num_threads_for_ranks(R: int) -> int:
     assert R > 0, f"R must be positive, got {R}"
-    assert R <= 1024, f"inter_rank_sync supports at most 1024 ranks, got {R}"
-    return max(32, ((R + 31) // 32) * 32)
+    return min(256, max(32, ((R + 31) // 32) * 32))
 
 
 @functools.lru_cache(maxsize=None)

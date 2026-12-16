@@ -1602,7 +1602,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
     const int32_t NvS =
         static_cast<int32_t>(tiling.num_max_tokens_per_rank);
     const int32_t B = static_cast<int32_t>(tiling.num_prefetch_slots);
-    const int32_t epn = E / R;
+    const int32_t epn = (E + R - 1) / R;
     const int32_t N = S * K;
     const int32_t tpe_off =
         static_cast<int32_t>(tiling.symmetric_tpe_offset);
@@ -1916,8 +1916,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
         // Each core accumulates token counts for its owner_assigned ranks.
         for (int32_t owner = owner_begin; owner < owner_end; ++owner) {
             int32_t total = 0;
-            int32_t e_begin = owner * epn;
-            int32_t e_end = e_begin + epn;
+            int32_t e_begin = ExpertBegin(owner, E, R);
+            int32_t e_end = e_begin + ExpertCount(owner, E, R);
 
             for (int32_t base = e_begin; base < e_end; base += reduce_tile_elems) {
                 const int32_t len = IntMin(reduce_tile_elems, e_end - base);
@@ -2028,8 +2028,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
             resource.ubBuf.template GetBufferByByte<int32_t>(static_cast<uint32_t>(s_alloc_bytes));
 
         for (int32_t owner = core_idx; owner < R; owner += core_num) {
-            const int32_t expert_base = owner * epn;
+            const int32_t expert_base = ExpertBegin(owner, E, R);
+            const int32_t owner_experts = ExpertCount(owner, E, R);
             const int32_t owner_row_offset = owner * s_alloc_row_elems;
+            if (owner_experts == 0) {
+                continue;
+            }
 
             AscendC::Duplicate(s_alloc_ub, static_cast<int32_t>(0), s_alloc_elems);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -2039,7 +2043,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::DataCopyExtParams copy_params(
                     1,
-                    static_cast<uint32_t>(epn * kInt32Bytes),
+                    static_cast<uint32_t>(owner_experts * kInt32Bytes),
                     0,
                     0,
                     0);
@@ -2087,7 +2091,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
 
                 int32_t selected_local_expert = 0;
                 int32_t max_remaining = s_alloc_ub.GetValue(owner_row_offset);
-                for (int32_t local_expert = 1; local_expert < epn; ++local_expert) {
+                for (int32_t local_expert = 1; local_expert < owner_experts; ++local_expert) {
                     const int32_t remaining = s_alloc_ub.GetValue(owner_row_offset + local_expert);
                     if (remaining > max_remaining) {
                         max_remaining = remaining;
@@ -2115,9 +2119,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
             AscendC::PipeBarrier<PIPE_ALL>();
             AscendC::DataCopyExtParams alloc_store_params(
                 static_cast<uint16_t>(R),
-                static_cast<uint32_t>(epn * kInt32Bytes),
+                static_cast<uint32_t>(owner_experts * kInt32Bytes),
                 0,
-                static_cast<uint32_t>((E - epn) * kInt32Bytes),
+                static_cast<uint32_t>((E - owner_experts) * kInt32Bytes),
                 0);
             AscendC::DataCopyPad(
                 alloc_gm[expert_base],
@@ -2133,7 +2137,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                 (__ubuf__ int32_t*)s_alloc_ub.GetPhyAddr(),
                 reinterpret_cast<__gm__ int32_t*>(alloc_cumsum),
                 R,
-                epn,
+                owner_experts,
                 s_alloc_row_elems,
                 expert_base,
                 static_cast<int32_t>(cumsum_thread_count));
@@ -2174,8 +2178,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
-        const int32_t local_expert_begin = d * epn;
-        const int32_t local_expert_end = local_expert_begin + epn;
+        const int32_t local_expert_begin = ExpertBegin(d, E, R);
+        const int32_t local_expert_end =
+            local_expert_begin + ExpertCount(d, E, R);
         asc_vf_call<SelectPrefetchExpertsSimt>(
             dim3(static_cast<uint32_t>(prefetch_thread_count)),
             (__ubuf__ int32_t*)group_counts_ub.GetPhyAddr(),

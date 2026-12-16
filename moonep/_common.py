@@ -301,9 +301,8 @@ def cross_rank_barrier(
       visible to subsequent TMA (``cp.async.bulk``) accesses issued by the
       executing thread.
     """
-    assert num_threads >= num_ranks, (
-        "cross_rank_barrier requires blockDim.x >= num_ranks: "
-        f"num_threads={num_threads}, num_ranks={num_ranks}"
+    assert num_threads > 0, (
+        f"cross_rank_barrier requires a non-empty CTA: num_threads={num_threads}"
     )
     # Writer side of the alias bridge: must precede the barrier release so the
     # multicast stores are published in a state coherent for unicast readers.
@@ -314,8 +313,8 @@ def cross_rank_barrier(
         phase = status & 1
         sign = status >> 1
         # Each rank sends +/-1 to the peer's current phase slot; sign picks the direction for self-reset.
-        if tid < num_ranks:
-            peer = (meta_buf.iterator + (tid * meta_stride + barrier_off + phase)).toint()
+        for peer_rank in cutlass.range(tid, num_ranks, num_threads):
+            peer = (meta_buf.iterator + (peer_rank * meta_stride + barrier_off + phase)).toint()
             delta = Int32(1)
             if sign != 0:
                 delta = Int32(-1)

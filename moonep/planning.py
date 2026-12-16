@@ -26,6 +26,7 @@ from cutlass.cute.runtime import make_ptr
 
 from moonep._common import cp_async_bulk_g2s, cross_rank_barrier, grid_sync
 from moonep.constants import KIDX_BITS
+from moonep.expert_layout import ExpertLayout
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +53,7 @@ class MoonEPCommPlan:
         N = int(self.N)
         R = int(self.R)
         E = int(self.E)
-        epn = E // R
+        epn = ExpertLayout.create(E, R).slots
         NvS = int(self.NvS)
         assert self.dst.dtype == torch.int32 and self.dst.is_contiguous()
         assert self.dst.numel() == N
@@ -112,6 +113,38 @@ def ceil_pow2(x):
 def log2_r(R):
     """Return max(ceil(log2(R + 1)), 1), for fixed-trip-count rank binary search."""
     return max(R.bit_length(), 1)
+
+
+@cute.jit
+def expert_begin_for_rank(rank, E: cutlass.Constexpr, R: cutlass.Constexpr):
+    base = cutlass.const_expr(E // R)
+    remainder = cutlass.const_expr(E % R)
+    return rank * base + cutlass.min(rank, remainder)
+
+
+@cute.jit
+def expert_count_for_rank(rank, E: cutlass.Constexpr, R: cutlass.Constexpr):
+    base = cutlass.const_expr(E // R)
+    remainder = cutlass.const_expr(E % R)
+    count = Int32(base)
+    if rank < remainder:
+        count += 1
+    return count
+
+
+@cute.jit
+def expert_owner(expert, E: cutlass.Constexpr, R: cutlass.Constexpr):
+    base = cutlass.const_expr(E // R)
+    remainder = cutlass.const_expr(E % R)
+    if cutlass.const_expr(remainder == 0):
+        return expert // base
+    wide_count = cutlass.const_expr(base + 1)
+    split = cutlass.const_expr(wide_count * remainder)
+    if expert < split:
+        return expert // wide_count
+    if cutlass.const_expr(base == 0):
+        return expert
+    return remainder + (expert - split) // base
 
 
 # ============================================================
@@ -345,7 +378,7 @@ class PlanningKernel:
         R = cutlass.const_expr(self.R)
         ms = cutlass.const_expr(self.meta_stride)
         N = cutlass.const_expr(self.N)
-        epn = cutlass.const_expr(self.E // self.R)
+        epn = cutlass.const_expr((self.E + self.R - 1) // self.R)
         num_sms = cutlass.const_expr(self.num_sms)
         meta_t = cute.make_tensor(meta, cute.make_layout((R * ms,)))
         mc_t = cute.make_tensor(mc, cute.make_layout((R * ms,)))
@@ -500,7 +533,7 @@ class PlanningKernel:
         E = cutlass.const_expr(self.E)
         S = cutlass.const_expr(self.S)
         K = cutlass.const_expr(self.K)
-        epn = cutlass.const_expr(E // R)
+        epn = cutlass.const_expr((E + R - 1) // R)
         LOG2_R = cutlass.const_expr(log2_r(R))
         EB_PAD = cutlass.const_expr(ceil_pow2(2 * epn))
         IPT_EB = cutlass.const_expr(ceil_div(EB_PAD, BLOCK_DIM_P2))
@@ -560,7 +593,7 @@ class PlanningKernel:
         PD_SCRATCH_INTS = cutlass.const_expr(PD_ETC_OFF + PD_ETC_LEN)
         scratch_ints = cutlass.const_expr(max(
             R * S1_COLS,
-            E + E // R + R,
+            E + epn + R,
             (E + 1) * (BLOCK_DIM_P2 // 32 + 1),
             PD_SCRATCH_INTS,
         ))
@@ -631,7 +664,7 @@ class PlanningKernel:
                         run = 0
                         for r in cutlass.range_constexpr(R):
                             run += s_tpe[r, tid]; s_tpe[r, tid] = run
-                        cute.arch.atomic_add(group_tokens.iterator + expert_idx // epn, run, scope="gpu")
+                        cute.arch.atomic_add(group_tokens.iterator + expert_owner(expert_idx, E, R), run, scope="gpu")
                 cute.arch.barrier()
 
                 # Write the prefix sums back to meta; step3 queries them by rank/expert.
@@ -689,15 +722,16 @@ class PlanningKernel:
                 cute.make_layout((R, epn), stride=(epn, 1)),
             )
             for owner_rank in cutlass.range(pid, R, num_sms):
-                expert_base = owner_rank * epn
+                expert_base = expert_begin_for_rank(owner_rank, E, R)
+                owner_expert_count = expert_count_for_rank(owner_rank, E, R)
 
                 for idx in cutlass.range(tid, epn * R, num_threads):
                     local_expert_id = idx // R
                     rank_idx = idx - local_expert_id * R
                     global_expert = expert_base + local_expert_id
-                    s_alloc[rank_idx, local_expert_id] = (
-                        tpe_cumsum[R - 1, global_expert] if rank_idx == owner_rank else 0
-                    )
+                    s_alloc[rank_idx, local_expert_id] = 0
+                    if (rank_idx == owner_rank) and (local_expert_id < owner_expert_count):
+                        s_alloc[rank_idx, local_expert_id] = tpe_cumsum[R - 1, global_expert]
 
                 cute.arch.barrier()
 
@@ -746,9 +780,10 @@ class PlanningKernel:
                     rank_idx = idx // epn
                     local_expert_id = idx - rank_idx * epn
                     global_expert = expert_base + local_expert_id
-                    alloc_tensor[rank_idx, global_expert] = (
-                        s_alloc[rank_idx, local_expert_id]
-                    )
+                    if local_expert_id < owner_expert_count:
+                        alloc_tensor[rank_idx, global_expert] = (
+                            s_alloc[rank_idx, local_expert_id]
+                        )
 
                 cute.arch.barrier()
 
@@ -764,9 +799,10 @@ class PlanningKernel:
                     local_expert_id = idx // R
                     rank_idx = idx - local_expert_id * R
                     global_expert = expert_base + local_expert_id
-                    alloc_cumsum[global_expert, rank_idx] = (
-                        s_alloc[rank_idx, local_expert_id]
-                    )
+                    if local_expert_id < owner_expert_count:
+                        alloc_cumsum[global_expert, rank_idx] = (
+                            s_alloc[rank_idx, local_expert_id]
+                        )
 
                 cute.arch.barrier()
             grid_sync(bar_p, num_sms, tid)
@@ -805,8 +841,9 @@ class PlanningKernel:
                 all_remote_stats[stat_rank, stat_idx] = 0
             grid_sync(bar_p, num_sms, tid)
             for dest_rank in cutlass.range(pid, R, num_sms):
-                local_start = dest_rank * epn
-                local_end = local_start + epn
+                local_start = expert_begin_for_rank(dest_rank, E, R)
+                local_expert_count = expert_count_for_rank(dest_rank, E, R)
+                local_end = local_start + local_expert_count
                 for expert_idx in cutlass.range(tid, E, num_threads):
                     cnt = alloc_tensor[dest_rank, expert_idx]
                     s_expert_counts[expert_idx] = cnt
@@ -837,7 +874,7 @@ class PlanningKernel:
                             )
                             s_selected_experts[slot] = expert_idx
                             all_experts_to_copy[dest_rank, slot] = expert_idx
-                            owner_rank = expert_idx // epn
+                            owner_rank = expert_owner(expert_idx, E, R)
                             cute.arch.atomic_add(
                                 elem_ptr(all_remote_stats, (owner_rank, 1)),
                                 1,
@@ -857,8 +894,9 @@ class PlanningKernel:
                     expert_id = -1
                     if group_idx < 2 * epn:
                         if group_idx < epn:
-                            expert_id = local_start + group_idx
-                            token_count = s_expert_counts[expert_id]
+                            if group_idx < local_expert_count:
+                                expert_id = local_start + group_idx
+                                token_count = s_expert_counts[expert_id]
                         else:
                             selected_expert = s_selected_experts[group_idx - epn]
                             if selected_expert >= 0:
@@ -1060,23 +1098,13 @@ class PlanningKernel:
                 d = v // NvS
                 dst_vals.append(v)
                 dests.append(d)
-            # Detect duplicate destination ranks in registers. Two i64 masks
-            # cover up to 128 ranks; host-side bounds guard larger configs.
-            seen_lo = Int64(0)
-            seen_hi = Int64(0)
+            # Compare only prior top-k destinations; this is independent of R
+            # and bounded by the existing K <= 32 constraint.
             for k in cutlass.range_constexpr(K):
-                d = dests[k]
                 dup = cutlass.Boolean(False)
-                if d < Int32(64):
-                    shift = Int64(d)
-                    bit = Int64(1) << shift
-                    dup = (seen_lo & bit) != Int64(0)
-                    seen_lo = seen_lo | bit
-                else:
-                    shift = Int64(d - Int32(64))
-                    bit = Int64(1) << shift
-                    dup = (seen_hi & bit) != Int64(0)
-                    seen_hi = seen_hi | bit
+                for prev in cutlass.range_constexpr(K):
+                    if prev < k:
+                        dup = dup | (dests[k] == dests[prev])
                 if dup:
                     dst_out[base_idx + k] = -(dst_vals[k]) - 1
         cute.arch.mbarrier_wait(pd_mbar, 0)
@@ -1173,7 +1201,7 @@ def allocate_planning_outputs(ctx: dict):
     to materialize.
     """
     E = ctx['E']
-    epn = E // ctx['R']
+    epn = ExpertLayout.create(E, ctx['R']).slots
     S = ctx['S']
     K = ctx['K']
     N = S * K
@@ -1218,7 +1246,7 @@ def allocate_planning_outputs(ctx: dict):
 def _check_planning_outputs(ctx: dict, cu_seqlens, plan) -> None:
     assert isinstance(plan, MoonEPCommPlan)
     E = ctx['E']
-    epn = E // ctx['R']
+    epn = ExpertLayout.create(E, ctx['R']).slots
     assert plan.N == ctx['S'] * ctx['K']
     assert plan.R == ctx['R']
     assert plan.E == E
@@ -1242,9 +1270,6 @@ def _check_dedup_encoding_bounds(ctx: dict) -> None:
     assert R * NvS <= int32_max, (
         "src_info linear encoding requires R*NvS <= int32_max: "
         f"R={R}, NvS={NvS}, R*NvS={R * NvS}, int32_max={int32_max}"
-    )
-    assert R <= 128, (
-        f"dst duplicate canonicalization rank bitset requires R <= 128, got {R}"
     )
     assert K <= (1 << KIDX_BITS) - 1, (
         f"primary_packed encoding requires K <= {(1 << KIDX_BITS) - 1}, got {K}"

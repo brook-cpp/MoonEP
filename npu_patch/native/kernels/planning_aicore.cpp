@@ -1949,8 +1949,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
         // 每个core负责owner_assigned个rank的token数统计
         for (int32_t owner = owner_begin; owner < owner_end; ++owner) {
             int32_t total = 0;
-            int32_t e_begin = owner * epn;
-            int32_t e_end = e_begin + epn;
+            int32_t e_begin = ExpertBegin(owner, E, R);
+            int32_t e_end = e_begin + ExpertCount(owner, E, R);
 
             for (int32_t base = e_begin; base < e_end; base += reduce_tile_elems) {
                 const int32_t len = IntMin(reduce_tile_elems, e_end - base);
@@ -2115,8 +2115,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
             resource.ubBuf.template GetBufferByByte<int32_t>(static_cast<uint32_t>(s_alloc_bytes));
 
         for (int32_t owner = core_idx; owner < R; owner += core_num) {
-            const int32_t expert_base = owner * epn;
+            const int32_t expert_base = ExpertBegin(owner, E, R);
+            const int32_t owner_experts = ExpertCount(owner, E, R);
             const int32_t owner_row_offset = owner * s_alloc_row_elems;
+            if (owner_experts == 0) {
+                continue;
+            }
 
             AscendC::Duplicate(s_alloc_ub, static_cast<int32_t>(0), s_alloc_elems);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -2126,7 +2130,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::DataCopyExtParams copy_params(
                     1,
-                    static_cast<uint32_t>(epn * kInt32Bytes),
+                    static_cast<uint32_t>(owner_experts * kInt32Bytes),
                     0,
                     0,
                     0);
@@ -2174,7 +2178,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
 
                 int32_t selected_local_expert = 0;
                 int32_t max_remaining = s_alloc_ub.GetValue(owner_row_offset);
-                for (int32_t local_expert = 1; local_expert < epn; ++local_expert) {
+                for (int32_t local_expert = 1; local_expert < owner_experts; ++local_expert) {
                     const int32_t remaining = s_alloc_ub.GetValue(owner_row_offset + local_expert);
                     if (remaining > max_remaining) {
                         max_remaining = remaining;
@@ -2203,7 +2207,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                 const int32_t dest_row_offset = dest * s_alloc_row_elems;
                 const int32_t store_elems = use_aligned_alloc_staging
                     ? s_alloc_row_elems
-                    : epn;
+                    : owner_experts;
                 const int32_t gm_row_offset = use_aligned_alloc_staging
                     ? (dest * R + owner) * s_alloc_row_elems
                     : dest * E + expert_base;
@@ -2239,14 +2243,14 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
             BuildAllocCumsumA2(
                 (__ubuf__ int32_t*)s_alloc_ub.GetPhyAddr(),
                 R,
-                epn,
+                owner_experts,
                 s_alloc_row_elems);
             AscendC::PipeBarrier<PIPE_ALL>();
             // Batch the expert-major cumsum transpose when the temporary
             // matrix fits in the remaining UB. Each row is data-block aligned.
             const int64_t transpose_bytes = static_cast<int64_t>(epn) * R * kInt32Bytes;
             if (R % 8 == 0 && s_alloc_bytes + transpose_bytes <= kPlanningUbSizeBytes) {
-                for (int32_t local_expert = 0; local_expert < epn; ++local_expert) {
+                for (int32_t local_expert = 0; local_expert < owner_experts; ++local_expert) {
                     for (int32_t dest = 0; dest < R; ++dest) {
                         quota_ub.SetValue(local_expert * R + dest,
                             s_alloc_ub.GetValue(dest * s_alloc_row_elems + local_expert));
@@ -2255,8 +2259,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                 AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
                 constexpr int32_t kTransposeCopyElems = 16376;
-                for (int32_t pos = 0; pos < epn * R; pos += kTransposeCopyElems) {
-                    const int32_t len = IntMin(kTransposeCopyElems, epn * R - pos);
+                for (int32_t pos = 0; pos < owner_experts * R; pos += kTransposeCopyElems) {
+                    const int32_t len = IntMin(kTransposeCopyElems, owner_experts * R - pos);
                     AscendC::DataCopyExtParams cp(1, len * kInt32Bytes, 0, 0, 0);
                     AscendC::DataCopyPad(alloc_cumsum_gm[expert_base * R + pos], quota_ub[pos], cp);
                 }
@@ -2267,7 +2271,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                 // Transpose one expert row at a time into the quota UB tile and
                 // publish it through the MTE3 path instead.
                 for (int32_t local_expert = 0;
-                     local_expert < epn;
+                     local_expert < owner_experts;
                      ++local_expert) {
                     for (int32_t dest = 0; dest < R; ++dest) {
                         quota_ub.SetValue(
@@ -2305,10 +2309,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         for (int32_t dest = core_idx; dest < R; dest += core_num) {
             for (int32_t owner = 0; owner < R; ++owner) {
-                for (int32_t local_base = 0; local_base < epn;
+                const int32_t owner_experts = ExpertCount(owner, E, R);
+                const int32_t expert_base = ExpertBegin(owner, E, R);
+                for (int32_t local_base = 0; local_base < owner_experts;
                      local_base += kFillTileElems) {
                     const int32_t len =
-                        IntMin(kFillTileElems, epn - local_base);
+                        IntMin(kFillTileElems, owner_experts - local_base);
                     AscendC::DataCopyExtParams copy_params(
                         1,
                         static_cast<uint32_t>(len * kInt32Bytes),
@@ -2319,7 +2325,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
                         (dest * R + owner) * alloc_staging_row_elems +
                         local_base;
                     const int32_t compact_offset =
-                        dest * E + owner * epn + local_base;
+                        dest * E + expert_base + local_base;
 
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
                     AscendC::DataCopyPad(
@@ -2381,8 +2387,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void planning_ker
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
 
-        const int32_t local_expert_begin = d * epn;
-        const int32_t local_expert_end = local_expert_begin + epn;
+        const int32_t local_expert_begin = ExpertBegin(d, E, R);
+        const int32_t local_expert_end =
+            local_expert_begin + ExpertCount(d, E, R);
         SelectPrefetchExpertsA2(
             (__ubuf__ int32_t*)group_counts_ub.GetPhyAddr(),
             (__ubuf__ int32_t*)selected_experts_ub.GetPhyAddr(),

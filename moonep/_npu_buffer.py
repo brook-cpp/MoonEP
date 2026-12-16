@@ -30,6 +30,7 @@ import torch
 import torch_npu
 
 from npu_patch import ShmemRuntime, buffer_c
+from .expert_layout import ExpertLayout
 
 
 def _require_npu():
@@ -63,6 +64,9 @@ def _tag_layout(tensor, local_rank, num_ep_ranks, num_home, num_slots):
     tensor._moonep_num_ep_ranks = int(num_ep_ranks)
     tensor._moonep_num_home = int(num_home)
     tensor._moonep_num_slots = int(num_slots)
+    layout = ExpertLayout.create(int(num_home), int(num_ep_ranks))
+    tensor._moonep_expert_begin = layout.begin(int(local_rank))
+    tensor._moonep_local_count = layout.count(int(local_rank))
     return tensor
 
 
@@ -91,11 +95,12 @@ def _take_owned() -> list:
 
 
 def _home_slot_projection(E, B, R, H, Hp, dtype, device, local_rank):
-    epn = int(E) // int(R)
+    epn = (int(E) + int(R) - 1) // int(R)
     home, _, _ = buffer_c.create_vmm_physical([epn, H, Hp], dtype, device)
     slot, _, _ = buffer_c.create_vmm_physical([B, H, Hp], dtype, device)
     full = buffer_c.create_full_projection_tensor(
-        home, slot, int(E), int(B), int(local_rank), device)
+        home, slot, int(E), int(B), int(local_rank), device,
+        compact=int(E) % int(R) != 0)
     buffer_c.attach_local_source_vas(full, home.data_ptr(), slot.data_ptr())
     full._npu_home_chunk = home
     full._npu_slot_chunk = slot
@@ -125,11 +130,15 @@ def create_full_weight(
     """
     E, B, R = int(num_experts), int(slot_rows), int(num_ep_ranks)
     rank = int(local_rank)
-    epn = E // R
+    layout = ExpertLayout.create(E, R)
+    epn = layout.slots
     device = _current_device() if device is None else int(device)
     pool, home, slot = _home_slot_projection(
         E, B, R, int(hidden), int(hidden_prime), dtype, device, rank)
-    home.copy_(expert_table[rank * epn:(rank + 1) * epn])
+    home.zero_()
+    begin = layout.begin(rank)
+    count = layout.count(rank)
+    home[:count].copy_(expert_table[begin:begin + count])
     if source_offset:
         home.add_(source_offset)
     slot.zero_()
@@ -160,13 +169,17 @@ def create_full_grad_and_reduce_buffer(
     """
     E, B, R = int(num_experts), int(slot_rows), int(num_ep_ranks)
     rank = int(local_rank)
-    epn = E // R
+    layout = ExpertLayout.create(E, R)
+    epn = layout.slots
     H, Hp = int(hidden), int(hidden_prime)
     device = _current_device() if device is None else int(device)
 
     full_grad, home, slot = _home_slot_projection(
         E, B, R, H, Hp, dtype, device, rank)
-    home.copy_(grad_table[rank * epn:(rank + 1) * epn])
+    home.zero_()
+    begin = layout.begin(rank)
+    count = layout.count(rank)
+    home[:count].copy_(grad_table[begin:begin + count])
     slot.copy_(reduce_table[rank])
     # Logical [R,B,H,H'] over the local slot chunk: every rank slice is a
     # stride-0 alias, so this process backs only epn*H*H' floats and slice
@@ -183,9 +196,9 @@ def create_full_grad_and_reduce_buffer(
 
 def projection_home_slice(projection: torch.Tensor) -> torch.Tensor:
     """Directly readable local home slice of an ``[E+B]`` projection."""
-    epn = int(projection._moonep_num_home) // int(projection._moonep_num_ep_ranks)
+    local_count = int(projection._moonep_local_count)
     start = int(projection._projection.home_start)
-    return projection[start:start + epn]
+    return projection[start:start + local_count]
 
 
 def projection_slot_slice(projection: torch.Tensor) -> torch.Tensor:
@@ -205,7 +218,7 @@ def projection_slot_slice(projection: torch.Tensor) -> torch.Tensor:
 
 
 def remote_home_rows(projection: torch.Tensor, pe: int) -> torch.Tensor:
-    """Live view of rank ``pe``'s home chunk ``[E/R, H, H']``."""
+    """Live view of rank ``pe``'s padded home chunk ``[ceil(E/R), H, H']``."""
     _require_npu()
     return buffer_c.remote_view(projection._npu_home_chunk, int(pe))
 
@@ -246,9 +259,10 @@ def expert_pool_row(pool, expert):
     """
     rank = int(pool._moonep_local_rank)
     R = int(pool._moonep_num_ep_ranks)
-    epn = int(pool._moonep_num_home) // R
+    layout = ExpertLayout.create(int(pool._moonep_num_home), R)
     expert = int(expert)
-    owner, local = expert // epn, expert % epn
+    owner = layout.owner(expert)
+    local = layout.local_index(expert)
     if owner == rank:
         return pool._npu_home_chunk[local]
     if ShmemRuntime.is_initialized():

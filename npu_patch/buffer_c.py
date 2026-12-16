@@ -520,7 +520,7 @@ def create_sym_tensor_from_source(source_va, shape, dtype: torch.dtype, device,
     overrunning in async MTE.
 
     ``allow_logical_extent`` exists only for the prefetch home ABI: it derives
-    ``epn=E/R`` from the logical ``E``, but the kernel only touches the local
+    ``epn=ceil(E/R)`` from the logical ``E``, but the kernel only touches the local
     ``epn`` rows. GradReduce must not use this exemption because its native ABI
     interprets dim 0 directly as ``epn``.
     The returned tensor's ``data_ptr()`` is the local symmetric base (the
@@ -576,27 +576,21 @@ class VmmProjection:
         self._destroyed = True
 
 
-def create_full_projection_tensor(home, slot, E, B, rank, device):
+def create_full_projection_tensor(home, slot, E, B, rank, device, *, compact=False):
     """Build the real ``[E+B, H, H']`` VMM projection view of section 6.4
     (replaces ``torch.empty``).
 
     ``home`` / ``slot`` must be registered VMM chunks
     (``create_vmm_physical``); their ``_vmm_allocation`` provides the
     gran-aligned physical segments. Mapping:
-      - when ``epn*row % gran == 0``, keep the "global expert row" layout: the
+      - with ``compact=False``, keep the "global expert row" layout: the
         home segment maps to logical global expert rows
         ``[rank*epn, (rank+1)*epn)`` (``aclrtMapMem`` requires the mapped VA to
         be gran-aligned; ``epn*row`` being a gran multiple guarantees every
         rank's ``rank*epn*row`` is aligned);
-      - otherwise fall back: the home segment starts at the projection base
-        (``[0, epn*row)``) and the slot segment starts at
-        ``ALIGN_UP(epn*row, lcm(gran, row))`` -- ``lcm(gran, row)`` satisfies
-        both aclrtMapMem's gran alignment and the tensor row-boundary
-        (``row``) alignment, so ``slot_start`` equals exactly
-        ``slot_off // row`` (otherwise slot_off lands mid-row and the alias
-        breaks). If ``slot_start > E`` (equivalently
-        ``lcm(gran,row)/row > E``), the config cannot be represented as a
-        ``[E+B]`` row-aligned projection and ValueError is raised.
+      - with ``compact=True``, map this rank's padded home chunk at local row 0
+        while retaining the slot segment after global row E. Dummy home rows
+        therefore cannot overlap another rank's logical global expert range.
     In the "global" layout the slot segment starts at ``ALIGN_UP(E*row, gran)``
     (logical rows ``[E, E+B)`` when ``E*row`` is a gran multiple). The reserved
     VA covers only the two mapped segments; the other rows are
@@ -613,6 +607,9 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
 
     ``device`` is the current logical device id. Access permissions use the
     same ID policy as ``create_vmm_physical``.
+    ``compact`` maps the local home chunk at row 0 and keeps slots after E;
+    it is used for non-divisible E/R so dummy home rows cannot overlap another
+    rank's logical global expert rows.
     """
     H, Hp = int(home.shape[1]), int(home.shape[2])
     row = H * Hp * int(home.element_size())
@@ -630,7 +627,7 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
     step = _lcm(gran, row)
     if (epn * row) % gran != 0:
         raise ValueError(f'epn * row % gran = {epn * row % gran}, while epn * row should be a multiple of gran')
-    home_off = int(rank) * epn * row
+    home_off = 0 if compact else int(rank) * epn * row
     slot_off = _align_up(E * row, gran)
     home_start = home_off // row
     slot_start = slot_off // row

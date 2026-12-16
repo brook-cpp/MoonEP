@@ -40,9 +40,9 @@ where $T_e$ is the number of tokens routed to expert $e$, and $\bar{T}$ is the e
 
 ### Integration
 
-**Notation**: `S` = input tokens per rank, `K` = routed top-k per token, `E` = total routed experts in the EP group, `R` = number of EP ranks (EP comm size), `epn = E/R` = local experts and prefetch/reduce slots per rank, `NvS` = dispatched token slots per rank (`S × K` real tokens plus per-VM-group padding), `H` = hidden size, `H'` = expert FFN intermediate size.
+**Notation**: `S` = input tokens per rank, `K` = routed top-k per token, `E` = total routed experts in the EP group, `R` = number of EP ranks (EP comm size), `epn = ceil(E/R)` = maximum local experts and prefetch/reduce slots per rank, `NvS` = dispatched token slots per rank (`S × K` real tokens plus per-VM-group padding), `H` = hidden size, `H'` = expert FFN intermediate size. Local expert ranges are contiguous and differ by at most one expert per rank; `buffer.expert_layout` exposes the exact mapping and `buffer.local_expert_count` excludes unused tail rows.
 
-MoonEP's communication API receives each projection as a local expert tensor `[epn, H, H']` plus an all-rank prefetch-buffer view `[R, epn, H, H']`. The integrating framework exposes this rank's local experts followed by its local prefetch slice as one contiguous `[2*epn, H, H']` compute view for the VM group GEMM; the planner-produced `cu_seqlens[2*epn]` selects the active rows.
+MoonEP's communication API receives each projection as a local expert tensor `[epn, H, H']` plus an all-rank prefetch-buffer view `[R, epn, H, H']`. The integrating framework exposes this rank's local experts followed by its local prefetch slice as one contiguous `[2*epn, H, H']` compute view for the VM group GEMM; the planner-produced `cu_seqlens[2*epn]` selects the active rows. On ranks with fewer than `epn` real local experts, the unused home rows are inactive and have zero-length `cu_seqlens` groups.
 
 #### Weight buffer
 
@@ -76,7 +76,7 @@ buffer = Buffer(S=4096, H=7168, K=8, E=256, num_ep_ranks=8,
                 num_sms=32, token_padding=128)
 ```
 
-- `num_sms=None` defaults to 32. The current implementation derives `epn = E // num_ep_ranks` internally.
+- `num_sms=None` defaults to 32. The implementation derives `epn = ceil(E / num_ep_ranks)` internally; `E` need not be divisible by `num_ep_ranks` (for example, `E=896` with EP=120 uses eight slots per rank, with 56 ranks owning eight experts and 64 ranks owning seven).
 - `dispatch` / `combine` / `prefetch_weight` / `reduce_grad` all accept `async_finish=True` to run on the comm stream and return a CUDA event.
 - `combine` defaults to `inter_rank_sync=True`, which runs an explicit rank sync before staging. Pass `inter_rank_sync=False` to skip this pre-staging sync; the combine kernel still performs its own entry cross-rank barrier.
 

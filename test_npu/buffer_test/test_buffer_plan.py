@@ -143,7 +143,7 @@ def run_case(rank, local_rank, R, case, use_udma: bool = True):
     bias = case["bias"]
     with_weights = case["weights"]
     seed = case.get("seed", 1234)
-    assert E % R == 0 and K <= E
+    assert K <= E
 
     buffer = None
     try:

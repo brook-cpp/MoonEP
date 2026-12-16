@@ -3,6 +3,7 @@
 #include "kernel_operator.h"
 #include "shmem.h"
 
+#include "ascend_moonep/kernels/expert_layout.h"
 #include "ascend_moonep/kernels/launch.h"
 #include "opdev/bfloat16.h"
 
@@ -94,7 +95,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void prefetch_wei
         reinterpret_cast<__gm__ int32_t*>(experts_to_copy_addr);
 
     const int32_t ranks = aclshmem_n_pes();
-    const int64_t epn = (E + ranks - 1) / ranks;
     const int32_t my_rank = aclshmem_my_pe();
     const int32_t expert_tab_bytes = UdmaAlignUp(
         static_cast<int32_t>(2 * B * static_cast<int64_t>(sizeof(int32_t))),
@@ -147,8 +147,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void prefetch_wei
         const int64_t chunk = task % tasks_per_expert;
         const int64_t expert = expert_tab[compact_slot];
         const int64_t slot = slot_tab[compact_slot];
-        const int64_t owner = expert / epn;
-        const int64_t local_expert = expert % epn;
+        const int64_t owner = ascend_moonep::ExpertOwner(expert, E, ranks);
+        const int64_t local_expert =
+            expert - ascend_moonep::ExpertBegin(owner, E, ranks);
         const int64_t inner_offset = chunk * max_udma_elements;
         const int64_t source =
             local_expert * single_expert_elements + inner_offset;

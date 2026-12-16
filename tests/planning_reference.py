@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
+from moonep.expert_layout import ExpertLayout
+
 
 @dataclass(frozen=True)
 class ReferenceDedupPlan:
@@ -35,7 +37,8 @@ def launch_planning_torch_reference(
     S = ctx["S"]
     K = ctx["K"]
     N = S * K
-    epn = E // R
+    layout = ExpertLayout.create(E, R)
+    epn = layout.slots
     CAP = ctx["NvS_capacity"]
     NvS = ctx.get("NvS", CAP) # TODO: a bit odd; this lets scans omit NvS
     token_padding = ctx.get("token_padding", 1)
@@ -62,7 +65,8 @@ def launch_planning_torch_reference(
 
     group_tokens = torch.zeros(R, dtype=expert_count.dtype)
     for h in range(R):
-        group_tokens[h] = expert_count[h * epn:(h + 1) * epn].sum()
+        begin = layout.begin(h)
+        group_tokens[h] = expert_count[begin:begin + layout.count(h)].sum()
 
     # CAP is the real token capacity of each destination rank. Every source
     # rank has S*K routed entries, so sum(balance) = 0; positive means the
@@ -76,7 +80,7 @@ def launch_planning_torch_reference(
     # on return_alloc to match the kernel buffer.
     alloc = torch.zeros(E, R, dtype=torch.int32)
     for e in range(E):
-        alloc[e, e // epn] = expert_count[e]
+        alloc[e, layout.owner(e)] = expert_count[e]
 
     # z[h, d] is the token count home group h migrates to remote dest rank d.
     z = torch.zeros(R, R, dtype=torch.int32)
@@ -98,8 +102,10 @@ def launch_planning_torch_reference(
     # From the receive quotas, compute exactly which tokens go to which
     # remote rank.
     for h in range(R):
-        expert_start = h * epn
-        remaining = expert_count[expert_start:expert_start + epn].clone()
+        expert_start = layout.begin(h)
+        remaining = expert_count[
+            expert_start:expert_start + layout.count(h)
+        ].clone()
         quotas = z[h].clone()
 
         while True:
@@ -146,8 +152,8 @@ def launch_planning_torch_reference(
     zero_fill_by_rank = torch.zeros(R, 2 * epn, 2, dtype=torch.int32)
 
     for d in range(R):
-        local_start = d * epn
-        local_end = local_start + epn
+        local_start = layout.begin(d)
+        local_end = local_start + layout.count(d)
 
         remote_experts = [
             e for e in range(E)
@@ -162,7 +168,7 @@ def launch_planning_torch_reference(
         remote_stats_all[d, 0] = len(remote_experts)
         for b, e in enumerate(remote_experts):
             experts_to_copy[d, b] = e
-            remote_stats_all[e // epn, 1] += 1
+            remote_stats_all[layout.owner(e), 1] += 1
 
         start = 0
 
@@ -174,8 +180,9 @@ def launch_planning_torch_reference(
             expert_id = -1
 
             if g < epn:
-                expert_id = local_start + g
-                cnt = alloc[expert_id, d].item()
+                if g < layout.count(d):
+                    expert_id = local_start + g
+                    cnt = alloc[expert_id, d].item()
             else:
                 b = g - epn
                 if experts_to_copy[d, b].item() >= 0:

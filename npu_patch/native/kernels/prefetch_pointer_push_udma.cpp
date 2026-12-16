@@ -5,6 +5,7 @@
 #include <cstdint>
 #include "kernel_operator.h"
 #include "shmem.h"
+#include "ascend_moonep/kernels/expert_layout.h"
 #include "opdev/bfloat16.h"
 
 namespace moonep_urma_push {
@@ -75,7 +76,6 @@ __aicore__ inline void Run(
     auto* plan = reinterpret_cast<__gm__ int32_t*>(plan_addr);
     const int32_t ranks = aclshmem_n_pes();
     const int32_t rank = aclshmem_my_pe();
-    const int64_t epn = (experts + ranks - 1) / ranks;
     const int32_t data_offset = UdmaAlignUp(
         kUdmaUbExpertTabOffset + UdmaAlignUp(
             static_cast<int32_t>(2 * slots * sizeof(int32_t)), 32), 32);
@@ -111,9 +111,14 @@ __aicore__ inline void Run(
         int64_t active = 0;
         for (int64_t slot = 0; slot < slots; ++slot) {
             const int32_t expert = plan[peer * slots + slot];
-            if (expert >= 0 && expert / epn == rank) {
-                expert_tab[active] = expert % epn;
-                slot_tab[active++] = slot;
+            if (expert >= 0) {
+                const int32_t owner =
+                    ascend_moonep::ExpertOwner(expert, experts, ranks);
+                if (owner == rank) {
+                    expert_tab[active] =
+                        expert - ascend_moonep::ExpertBegin(owner, experts, ranks);
+                    slot_tab[active++] = slot;
+                }
             }
         }
         for (int64_t i = 0; i < active; ++i) {

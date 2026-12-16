@@ -79,15 +79,16 @@ DISPATCH_CASES = [
         min_R=2,
     ),
     KernelCase(
-        "single_expert_split",
-        S=9,
-        K=2,
-        epn=4,
+        "uneven_24_ep16",
+        S=17,
+        K=3,
+        epn=2,
+        total_experts=24,
         H=64,
         num_sms=8,
         token_padding=8,
-        routing="single_expert",
-        min_R=2,
+        min_R=16,
+        max_R=16,
     ),
 ]
 

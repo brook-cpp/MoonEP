@@ -13,6 +13,7 @@ import torch.distributed as dist
 
 from moonep.buffer import create_nvl_dist_tensor, pad_dim0_for_alignment
 from moonep import Buffer, MoonEPCommPlan
+from moonep.expert_layout import ExpertLayout
 from tests.kernel_test_utils import (
     clone_dedup_plan_fields,
     local_device_index,
@@ -57,9 +58,10 @@ def make_dist_pool(rank, R, epn, H, Hp, dtype):
     )
 
 
-def make_prefetch_args(rank, R, epn, H, Hp):
+def make_prefetch_args(rank, R, epn, H, Hp, layout=None):
     dev = "cuda"
-    local_ids = torch.arange(rank * epn, (rank + 1) * epn, device=dev)
+    layout = layout or ExpertLayout.create(R * epn, R)
+    local_ids = layout.begin(rank) + torch.arange(epn, device=dev)
     args = {}
     for name, offset in (("gate", 0.0), ("up", 1.0), ("down", 2.0)):
         args[f"local_{name}_weight"] = weight_base(
@@ -104,9 +106,11 @@ def assert_dedup_plan_semantic_equal(actual, expected):
     assert not errors, "; ".join(errors[:5])
 
 
-def grad_base(rank, epn, H, Hp, offset, dev):
+def grad_base(rank, epn, H, Hp, offset, dev, expert_begin=None):
+    if expert_begin is None:
+        expert_begin = rank * epn
     expert = (
-        rank * epn + torch.arange(epn, dtype=torch.float32, device=dev)
+        expert_begin + torch.arange(epn, dtype=torch.float32, device=dev)
     ).view(epn, 1, 1)
     row = torch.arange(H, dtype=torch.float32, device=dev).view(1, H, 1)
     col = torch.arange(Hp, dtype=torch.float32, device=dev).view(1, 1, Hp)
@@ -121,12 +125,13 @@ def reduce_base(R, epn, H, Hp, offset, dev):
     return offset + (src + 1.0) * 101.0 + slot * 11.0 + row * 0.03125 + col * 0.00390625
 
 
-def make_grad_reduce_args(rank, R, epn, H, Hp, offsets):
+def make_grad_reduce_args(rank, R, epn, H, Hp, offsets, layout=None):
     dev = "cuda"
+    layout = layout or ExpertLayout.create(R * epn, R)
     args = {}
     for i, name in enumerate(("gate", "up", "down")):
         args[f"local_{name}_grad"] = grad_base(
-            rank, epn, H, Hp, offsets[i], dev
+            rank, epn, H, Hp, offsets[i], dev, layout.begin(rank)
         ).contiguous()
         pool = make_dist_pool(rank, R, epn, H, Hp, torch.float32)
         pool[rank].copy_(reduce_base(R, epn, H, Hp, offsets[i + 3], dev)[rank])
@@ -136,12 +141,13 @@ def make_grad_reduce_args(rank, R, epn, H, Hp, offsets):
     return args
 
 
-def expected_local_grad(rank, R, epn, H, Hp, grad_offset, reduce_offset, experts_to_copy):
+def expected_local_grad(rank, R, epn, H, Hp, grad_offset, reduce_offset, experts_to_copy, layout=None):
     dev = "cuda"
-    expected = grad_base(rank, epn, H, Hp, grad_offset, dev)
+    layout = layout or ExpertLayout.create(R * epn, R)
+    expected = grad_base(rank, epn, H, Hp, grad_offset, dev, layout.begin(rank))
     reduce_vals = reduce_base(R, experts_to_copy.shape[1], H, Hp, reduce_offset, dev)
-    local_start = rank * epn
-    local_end = local_start + epn
+    local_start = layout.begin(rank)
+    local_end = local_start + layout.count(rank)
     for src_rank in range(R):
         for b in range(experts_to_copy.shape[1]):
             expert = int(experts_to_copy[src_rank, b].item())
@@ -150,7 +156,7 @@ def expected_local_grad(rank, R, epn, H, Hp, grad_offset, reduce_offset, experts
     return expected
 
 
-def assert_grad_reduced(rank, R, epn, H, Hp, experts_to_copy, args, offsets):
+def assert_grad_reduced(rank, R, epn, H, Hp, experts_to_copy, args, offsets, layout=None):
     pairs = [
         ("gate", args["local_gate_grad"], args["gate_reduce_buffer"], offsets[0], offsets[3]),
         ("up", args["local_up_grad"], args["up_reduce_buffer"], offsets[1], offsets[4]),
@@ -158,7 +164,7 @@ def assert_grad_reduced(rank, R, epn, H, Hp, experts_to_copy, args, offsets):
     ]
     for name, local_grad, reduce_buffer, grad_offset, reduce_offset in pairs:
         expected = expected_local_grad(
-            rank, R, epn, H, Hp, grad_offset, reduce_offset, experts_to_copy
+            rank, R, epn, H, Hp, grad_offset, reduce_offset, experts_to_copy, layout
         )
         assert torch.allclose(
             local_grad, expected, rtol=0.0, atol=1e-5
@@ -192,18 +198,19 @@ def assert_raises_assertion(expected_substr, fn):
         raise AssertionError(f"expected AssertionError containing {expected_substr!r}")
 
 
-def test_e2e():
+def _run_e2e(total_experts=None):
     rank, R = setup()
-    # epn=8 keeps both bf16 weight and fp32 grad chunks VMM-granularity aligned.
-    S, H, K, E = 256, 1024, 4, R * 8
-    epn = E // R
-    Hp = 128
+    S, H, K = 256, 1024, 4
+    E = R * 8 if total_experts is None else total_experts
+    layout = ExpertLayout.create(E, R)
+    epn = layout.slots
+    Hp = 128 if layout.remainder == 0 else 512
     num_sms = 32
     buffer = Buffer(S, H, K, E, R, num_sms=num_sms)
-    sync_prefetch_args = make_prefetch_args(rank, R, epn, H, Hp)
-    async_prefetch_args = make_prefetch_args(rank, R, epn, H, Hp)
-    reuse_prefetch_args = make_prefetch_args(rank, R, epn, H, Hp)
-    no_prefetch_args = make_prefetch_args(rank, R, epn, H, Hp)
+    sync_prefetch_args = make_prefetch_args(rank, R, epn, H, Hp, layout)
+    async_prefetch_args = make_prefetch_args(rank, R, epn, H, Hp, layout)
+    reuse_prefetch_args = make_prefetch_args(rank, R, epn, H, Hp, layout)
+    no_prefetch_args = make_prefetch_args(rank, R, epn, H, Hp, layout)
 
     hidden, weights, topk, tpe = make_inputs(rank, S, H, K, E)
 
@@ -356,7 +363,7 @@ def test_e2e():
         hidden, weights, topk, tpe,
     )
     grad_offsets = (1000.0, 2000.0, 3000.0, 4000.0, 5000.0, 6000.0)
-    grad_args = make_grad_reduce_args(rank, R, epn, H, Hp, grad_offsets)
+    grad_args = make_grad_reduce_args(rank, R, epn, H, Hp, grad_offsets, layout)
     out_grad_sync, _, _ = buffer.combine(
         plan=plan_snapshot,
         hidden_nvsh=h_for_combine,
@@ -364,14 +371,14 @@ def test_e2e():
     buffer.reduce_grad(plan=plan_snapshot, **grad_args)
     torch.cuda.synchronize()
     assert torch.equal(out_sync_snap, out_grad_sync), "sync grad_reduce combine output mismatch"
-    assert_grad_reduced(rank, R, epn, H, Hp, plan_snapshot.experts_to_copy, grad_args, grad_offsets)
+    assert_grad_reduced(rank, R, epn, H, Hp, plan_snapshot.experts_to_copy, grad_args, grad_offsets, layout)
 
     # Re-run dispatch to re-populate NVL for async combine
     h_for_combine, _, _, _ = buffer.dispatch(
         hidden, weights, topk, tpe,
     )
     async_grad_offsets = (11000.0, 12000.0, 13000.0, 14000.0, 15000.0, 16000.0)
-    async_grad_args = make_grad_reduce_args(rank, R, epn, H, Hp, async_grad_offsets)
+    async_grad_args = make_grad_reduce_args(rank, R, epn, H, Hp, async_grad_offsets, layout)
     out_async, _, _combine_ev = buffer.combine(
         plan=plan_snapshot,
         hidden_nvsh=h_for_combine,
@@ -387,7 +394,7 @@ def test_e2e():
 
     assert torch.equal(out_sync_snap, out_async), "combine output mismatch"
     assert_grad_reduced(
-        rank, R, epn, H, Hp, plan_snapshot.experts_to_copy, async_grad_args, async_grad_offsets
+        rank, R, epn, H, Hp, plan_snapshot.experts_to_copy, async_grad_args, async_grad_offsets, layout
     )
 
     if rank == 0:
@@ -395,6 +402,14 @@ def test_e2e():
 
     buffer.destroy()
     dist.destroy_process_group()
+
+
+def test_e2e():
+    _run_e2e()
+
+
+def test_e2e_uneven_expert_layout():
+    _run_e2e(total_experts=24)
 
 
 if __name__ == "__main__":

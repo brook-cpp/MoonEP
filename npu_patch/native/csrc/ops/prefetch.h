@@ -15,5 +15,6 @@ torch::Tensor LaunchPrefetch(
 
 // Stateless submissions: caller owns Tensor/table lifetime and consumer final use.
 torch::Tensor LaunchPrefetchPushPointers(torch::Tensor pointers, torch::Tensor slots,
-    torch::Tensor plan, int64_t local_experts, bool use_udma, int64_t num_sms);
+    torch::Tensor plan, int64_t local_experts, int64_t num_experts,
+    bool use_udma, int64_t num_sms);
 }  // namespace ascend_moonep::ops

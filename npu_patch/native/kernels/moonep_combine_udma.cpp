@@ -175,9 +175,12 @@ __forceinline__ __aicore__ uint32_t CombineGetChunkQpIndex(
 }
 
 __forceinline__ __aicore__ uint32_t CombineGetGroupWidth(uint32_t world_size) {
-    return world_size < kCombineMaxGroupWidth
-        ? world_size
-        : kCombineMaxGroupWidth;
+    if (world_size < kCombineMaxGroupWidth) {
+        return world_size;
+    }
+    return world_size % kCombineMaxGroupWidth == 0
+        ? kCombineMaxGroupWidth
+        : kCombineMaxGroupWidth / 2U;
 }
 
 __forceinline__ __aicore__ uint32_t CombineGetGroupRankIndex(

@@ -115,6 +115,7 @@ ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce(
     void* reduce_buffers,
     const int32_t* experts_to_copy,
     int32_t experts,
+    int32_t num_experts,
     int32_t hidden,
     int32_t projection,
     int32_t ranks,
@@ -125,13 +126,13 @@ ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce(
 // Local canonical target pointer table; source slots remain symmetric.
 ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce_targets(
     void* stream, void* target_ptrs, void* reduce_buffers,
-    const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+    const int32_t* experts_to_copy, int32_t epn, int32_t num_experts, int32_t hidden,
     int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
     int32_t blocks);
 
 ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce_targets_udma(
     void* stream, void* target_ptrs, void* reduce_buffers, void* workspace,
-    const int32_t* experts_to_copy, int32_t epn, int32_t hidden,
+    const int32_t* experts_to_copy, int32_t epn, int32_t num_experts, int32_t hidden,
     int32_t projection, int32_t ranks, int32_t slots, int32_t rank,
     int32_t blocks);
 
@@ -142,6 +143,7 @@ ASCEND_MOONEP_EXPORT int moonep_shmem_grad_reduce_udma(
     void* workspace,
     const int32_t* experts_to_copy,
     int32_t epn,
+    int32_t num_experts,
     int32_t hidden,
     int32_t projection,
     int32_t ranks,
@@ -177,6 +179,7 @@ ASCEND_MOONEP_EXPORT int moonep_prefetch_pointer_push_mte(
     void* weight_slots,
     const int32_t* experts_to_copy,
     int64_t row_elements,
+    int32_t num_experts,
     int32_t local_experts,
     int32_t ranks,
     int32_t slots,

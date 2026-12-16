@@ -120,8 +120,7 @@ def compute_shmem_mem_size(
     """Per-PE symmetric heap bytes required to run MoonEP with the given config.
 
     Sums every symmetric allocation the Buffer and the framework make, then
-    rounds up to the 2 MiB large page (``core.init`` requires ``mem_size`` to be
-    2 MiB-aligned). With ``B = E // num_ep_ranks`` (this rank's expert share)
+    With ``B = ceil(E / num_ep_ranks)`` (the maximum local expert share)
     and ``NvS = S * K``, the itemized calculation is:
 
       Buffer symmetric chunks (per rank):
@@ -145,8 +144,7 @@ def compute_shmem_mem_size(
     only (legacy ``ShmemRuntime.init(mem_size=...)`` was removed).
     """
     R = num_ep_ranks
-    assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
-    B = E // R
+    B = (E + R - 1) // R
     NvS = S * K
 
     buffer_chunks = (

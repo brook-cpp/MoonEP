@@ -365,7 +365,6 @@ def main():
     S, K, E, H = args.tokens, args.topk, args.experts, args.hidden
     dev = f"npu:{local_rank}"
     assert R >= 2, f"dispatch benchmark requires at least 2 ranks, got {R}"
-    assert E % R == 0, f"E ({E}) must be divisible by world size ({R})"
     assert K <= E, f"K ({K}) must be <= E ({E})"
     targets = [float(value) for value in args.maxvios.split(",")]
 
